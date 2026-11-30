@@ -30,6 +30,7 @@ import {
 
 const TOKEN_KEY = "cj_jancieli_auth_token_v1";
 const API_URL_KEY = "cj_jancieli_api_url_v1";
+const DEFAULT_API_URL = "https://central-juridica-api.onrender.com";
 
 function getInitialApiUrl() {
   try {
@@ -37,10 +38,11 @@ function getInitialApiUrl() {
       typeof import.meta !== "undefined" && import.meta.env?.VITE_API_URL
         ? String(import.meta.env.VITE_API_URL).trim()
         : "";
-    const saved = window.localStorage.getItem(API_URL_KEY) || "";
-    return (saved || envUrl || "http://localhost:3001").replace(/\/+$/, "");
+    const chosen = (envUrl || DEFAULT_API_URL).replace(/\/+$/, "");
+    window.localStorage.setItem(API_URL_KEY, chosen);
+    return chosen;
   } catch {
-    return "http://localhost:3001";
+    return DEFAULT_API_URL;
   }
 }
 
@@ -2726,12 +2728,12 @@ export default function App() {
                 )}
               </div>
 
-              {/* 2. Motor de IA (OpenAI) */}
+              {/* 2. Motor de IA (Gemini Grátis / Groq Grátis / OpenAI) */}
               <div className="rounded-xl border border-slate-200 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-sm font-bold text-slate-900">
-                      2. Motor de IA (OpenAI — SDR, Atendimento & Carrosséis)
+                      2. Motor de IA (Google Gemini Grátis / Groq Grátis / OpenAI)
                     </div>
                     <div className="text-xs text-slate-500">
                       Status: {state.connections.openai?.lastSync}
@@ -2761,21 +2763,68 @@ export default function App() {
                     </button>
                   </div>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <select
+                    value={connDrafts.openai?.provider || "gemini"}
+                    onChange={(e) => {
+                      const nextProv = e.target.value;
+                      const defaultModels = {
+                        gemini: "gemini-3.5-flash-lite",
+                        groq: "llama-3.3-70b-versatile",
+                        openai: "gpt-4o-mini",
+                      };
+                      updateConnDraft("openai", "provider", nextProv);
+                      updateConnDraft(
+                        "openai",
+                        "model",
+                        defaultModels[nextProv] || "gemini-3.5-flash-lite"
+                      );
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
+                  >
+                    <option value="gemini">Google Gemini (Grátis)</option>
+                    <option value="groq">Groq (Grátis + OAB)</option>
+                    <option value="openai">OpenAI (Pago)</option>
+                  </select>
                   <input
                     type="password"
-                    placeholder="OpenAI API Key (sk-...)"
-                    value={connDrafts.openai?.apiKey || ""}
-                    onChange={(e) =>
-                      updateConnDraft("openai", "apiKey", e.target.value)
+                    placeholder={
+                      (connDrafts.openai?.provider || "gemini") === "groq"
+                        ? "Groq API Key (gsk_...)"
+                        : (connDrafts.openai?.provider || "gemini") === "openai"
+                        ? "OpenAI API Key (sk-...)"
+                        : "Gemini API Key (AIza...)"
                     }
+                    value={connDrafts.openai?.apiKey || ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      updateConnDraft("openai", "apiKey", val);
+                      if (val.startsWith("AIza")) {
+                        updateConnDraft("openai", "provider", "gemini");
+                        updateConnDraft(
+                          "openai",
+                          "model",
+                          "gemini-3.5-flash-lite"
+                        );
+                      } else if (val.startsWith("gsk_")) {
+                        updateConnDraft("openai", "provider", "groq");
+                        updateConnDraft(
+                          "openai",
+                          "model",
+                          "llama-3.3-70b-versatile"
+                        );
+                      } else if (val.startsWith("sk-")) {
+                        updateConnDraft("openai", "provider", "openai");
+                        updateConnDraft("openai", "model", "gpt-4o-mini");
+                      }
+                    }}
                     onKeyDown={(e) => handleConnEnter(e, "openai")}
                     className="sm:col-span-2 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
                   />
                   <input
                     type="text"
-                    placeholder="Modelo (gpt-4o-mini)"
-                    value={connDrafts.openai?.model || "gpt-4o-mini"}
+                    placeholder="Modelo (gemini-3.5-flash-lite)"
+                    value={connDrafts.openai?.model || "gemini-3.5-flash-lite"}
                     onChange={(e) =>
                       updateConnDraft("openai", "model", e.target.value)
                     }
@@ -2783,6 +2832,12 @@ export default function App() {
                     className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
                   />
                 </div>
+                <p className="text-[11px] text-slate-500">
+                  Modelos gratuitos atuais no AI Studio:{" "}
+                  <strong>gemini-3.5-flash-lite</strong> (mais rápido e maior
+                  cota diária) ou <strong>gemini-3.8-flash</strong> (mais
+                  avançado).
+                </p>
                 {testResults.openai && (
                   <p
                     className={`text-xs ${
