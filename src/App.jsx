@@ -32,6 +32,9 @@ const TOKEN_KEY = "cj_jancieli_auth_token_v1";
 const API_URL_KEY = "cj_jancieli_api_url_v1";
 const DEFAULT_API_URL = "https://central-juridica-api.onrender.com";
 
+/**
+ * Resolve a URL inicial da API (priorizando VITE_API_URL da Vercel).
+ */
 function getInitialApiUrl() {
   try {
     const envUrl =
@@ -46,6 +49,9 @@ function getInitialApiUrl() {
   }
 }
 
+/**
+ * Formata valores numéricos em Real Brasileiro (BRL).
+ */
 function formatBRL(value) {
   const num = Number(value) || 0;
   return num.toLocaleString("pt-BR", {
@@ -101,11 +107,12 @@ export default function App() {
   const [clientStageInput, setClientStageInput] = useState("");
   const [clientDealValueInput, setClientDealValueInput] = useState("");
 
-  // Formulário de edição de regras dos Agentes + Configurações
+  // Formulário de edição de regras dos Agentes + Treinamento do Escritório
   const [editingAgentId, setEditingAgentId] = useState(null);
   const [editingAgentRule, setEditingAgentRule] = useState("");
   const [morningHourInput, setMorningHourInput] = useState("8");
   const [maxCostInput, setMaxCostInput] = useState("500");
+  const [trainingPromptInput, setTrainingPromptInput] = useState("");
 
   // Formulário Marketing (Tráfego & Social Media)
   const [campaignName, setCampaignName] = useState("");
@@ -196,6 +203,7 @@ export default function App() {
         setOpeningBalanceInput(String(data.morningCashCheck?.openingBalance ?? 0));
         setMorningHourInput(String(data.settings?.morningBriefHour ?? 8));
         setMaxCostInput(String(data.settings?.maxCostPerContract ?? 500));
+        setTrainingPromptInput(data.settings?.firmTrainingPrompt || "");
       } catch (err) {
         setServerError(
           err.message ||
@@ -288,7 +296,7 @@ export default function App() {
       setLoginPassword("");
     } catch {
       setLoginError(
-        `Não foi possível conectar em ${cleanBase}. Confirme se o server.js está ligado (npm start).`
+        `Não foi possível conectar em ${cleanBase}. Se o servidor estava dormindo, aguarde 20 segundos e tente novamente.`
       );
     } finally {
       setLoginLoading(false);
@@ -325,10 +333,11 @@ export default function App() {
         body: JSON.stringify({
           morningBriefHour: Number(morningHourInput) || 8,
           maxCostPerContract: Number(maxCostInput) || 500,
+          firmTrainingPrompt: trainingPromptInput,
         }),
       });
       setState(res.state);
-      notify("Configurações dos agentes salvas no servidor.");
+      notify("Treinamento do escritório e parâmetros salvos no servidor.");
     } catch (err) {
       notify(err.message);
     }
@@ -770,7 +779,6 @@ export default function App() {
   const handleTestConnection = async (key) => {
     setBusyAction(`test-${key}`);
     try {
-      // Primeiro salva campos digitados (se houver) antes de testar
       const fields = { ...(connDrafts[key] || {}) };
       await apiFetch("/api/connections", {
         method: "POST",
@@ -878,7 +886,7 @@ export default function App() {
                   type="text"
                   value={apiUrl}
                   onChange={(e) => setApiUrl(e.target.value)}
-                  placeholder="http://localhost:3001 ou https://sua-api.onrender.com"
+                  placeholder="https://central-juridica-api.onrender.com"
                   className="w-full rounded-xl border border-slate-300 pl-9 pr-3 py-2.5 text-sm focus:border-slate-900 focus:outline-none"
                 />
               </div>
@@ -900,8 +908,7 @@ export default function App() {
                 />
               </div>
               <p className="text-[11px] text-slate-400">
-                Senha inicial padrão do servidor: <strong>jancieli2026</strong>{" "}
-                (altere via ADMIN_PASSWORD no servidor).
+                Senha inicial padrão: <strong>jancieli2026</strong>
               </p>
             </div>
 
@@ -1081,9 +1088,7 @@ export default function App() {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               const badgeCount =
-                item.id === "rotinas" || item.id === "painel"
-                  ? pendingApprovals.length
-                  : 0;
+                item.id === "rotinas" ? pendingApprovals.length : 0;
               return (
                 <button
                   key={item.id}
@@ -1097,7 +1102,7 @@ export default function App() {
                 >
                   <Icon className="h-4 w-4 shrink-0" />
                   <span>{item.label}</span>
-                  {badgeCount > 0 && item.id === "rotinas" && (
+                  {badgeCount > 0 && (
                     <span
                       className={`ml-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-semibold ${
                         isActive
@@ -1688,7 +1693,6 @@ export default function App() {
                         </span>
                       </div>
 
-                      {/* Atualização rápida de etapa e valor de contrato (alimenta Gestor de Tráfego) */}
                       <form
                         onSubmit={handleUpdateClientStage}
                         className="flex flex-wrap items-center gap-2 bg-slate-50 rounded-xl p-2.5 border border-slate-200/70"
@@ -1799,7 +1803,7 @@ export default function App() {
         )}
 
         {/* ===================================================================
-            3. AGENTES DE IA (REGRAS + PARÂMETROS DO ROBÔ MATINAL)
+            3. AGENTES DE IA (REGRAS + TREINAMENTO DO CLAUDE & PARÂMETROS)
         =================================================================== */}
         {activeTab === "agentes" && (
           <div className="space-y-6">
@@ -1895,50 +1899,63 @@ export default function App() {
               </div>
             </section>
 
-            {/* Configurações das automações do servidor */}
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-              <div className="flex items-center gap-2 mb-3">
+            {/* Treinamento do Escritório (Instruções do Claude) & Parâmetros */}
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+              <div className="flex items-center gap-2">
                 <Sliders className="h-4 w-4 text-slate-700" />
                 <h3 className="text-sm font-bold text-slate-900">
-                  Parâmetros Automáticos do Servidor
+                  Treinamento do Escritório (Instruções do Claude) & Parâmetros
                 </h3>
               </div>
-              <form
-                onSubmit={handleSaveSettings}
-                className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
-              >
+              <form onSubmit={handleSaveSettings} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Hora do Resumo da Manhã & Conferência de Caixa (0-23h)
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Treinamento & Estilo do Escritório (cole aqui as instruções,
+                    tom de voz e regras jurídicas que você já usa no seu Claude)
                   </label>
-                  <input
-                    type="number"
-                    min="0"
-                    max="23"
-                    value={morningHourInput}
-                    onChange={(e) => setMorningHourInput(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                  <textarea
+                    rows={4}
+                    value={trainingPromptInput}
+                    onChange={(e) => setTrainingPromptInput(e.target.value)}
+                    placeholder="Ex.: Atendemos Direito Trabalhista e Previdenciário com linguagem acolhedora, clara e sem juridiquês excessivo. Sempre perguntar se houve registro em carteira..."
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Limite de Custo p/ Corte de Anúncio Caro (R$)
-                  </label>
-                  <input
-                    type="number"
-                    min="50"
-                    step="10"
-                    value={maxCostInput}
-                    onChange={(e) => setMaxCostInput(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-                  />
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Hora do Resumo da Manhã & Conferência de Caixa (0-23h)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="23"
+                      value={morningHourInput}
+                      onChange={(e) => setMorningHourInput(e.target.value)}
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Limite de Custo p/ Corte de Anúncio Caro (R$)
+                    </label>
+                    <input
+                      type="number"
+                      min="50"
+                      step="10"
+                      value={maxCostInput}
+                      onChange={(e) => setMaxCostInput(e.target.value)}
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                  >
+                    Salvar Treinamento & Parâmetros
+                  </button>
                 </div>
-                <button
-                  type="submit"
-                  className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
-                >
-                  Salvar Parâmetros
-                </button>
               </form>
             </section>
           </div>
@@ -2583,7 +2600,7 @@ export default function App() {
       </main>
 
       {/* =====================================================================
-          MODAL: VINCULAR CONTAS REAIS (SEM DUPLICATAS + TESTE REAL DE CONEXÃO)
+          MODAL: VINCULAR CONTAS REAIS (COMPLETO + TESTE REAL DE CONEXÃO)
       ===================================================================== */}
       {showConnectModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto">
@@ -2728,12 +2745,12 @@ export default function App() {
                 )}
               </div>
 
-              {/* 2. Motor de IA (Gemini Grátis / Groq Grátis / OpenAI) */}
+              {/* 2. Motor de IA (Claude / Gemini / Groq / OpenAI) */}
               <div className="rounded-xl border border-slate-200 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-sm font-bold text-slate-900">
-                      2. Motor de IA (Google Gemini Grátis / Groq Grátis / OpenAI)
+                      2. Motor de IA (Claude Anthropic / Gemini / Groq / OpenAI)
                     </div>
                     <div className="text-xs text-slate-500">
                       Status: {state.connections.openai?.lastSync}
@@ -2765,10 +2782,11 @@ export default function App() {
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                   <select
-                    value={connDrafts.openai?.provider || "gemini"}
+                    value={connDrafts.openai?.provider || "claude"}
                     onChange={(e) => {
                       const nextProv = e.target.value;
                       const defaultModels = {
+                        claude: "claude-haiku-5-5",
                         gemini: "gemini-3.5-flash-lite",
                         groq: "llama-3.3-70b-versatile",
                         openai: "gpt-4o-mini",
@@ -2777,21 +2795,24 @@ export default function App() {
                       updateConnDraft(
                         "openai",
                         "model",
-                        defaultModels[nextProv] || "gemini-3.5-flash-lite"
+                        defaultModels[nextProv] || "claude-haiku-5-5"
                       );
                     }}
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
                   >
+                    <option value="claude">Claude (Anthropic)</option>
                     <option value="gemini">Google Gemini (Grátis)</option>
                     <option value="groq">Groq (Grátis + OAB)</option>
-                    <option value="openai">OpenAI (Pago)</option>
+                    <option value="openai">OpenAI (ChatGPT)</option>
                   </select>
                   <input
                     type="password"
                     placeholder={
-                      (connDrafts.openai?.provider || "gemini") === "groq"
+                      (connDrafts.openai?.provider || "claude") === "claude"
+                        ? "Claude API Key (sk-ant-...)"
+                        : (connDrafts.openai?.provider || "claude") === "groq"
                         ? "Groq API Key (gsk_...)"
-                        : (connDrafts.openai?.provider || "gemini") === "openai"
+                        : (connDrafts.openai?.provider || "claude") === "openai"
                         ? "OpenAI API Key (sk-...)"
                         : "Gemini API Key (AIza...)"
                     }
@@ -2799,7 +2820,10 @@ export default function App() {
                     onChange={(e) => {
                       const val = e.target.value;
                       updateConnDraft("openai", "apiKey", val);
-                      if (val.startsWith("AIza")) {
+                      if (val.startsWith("sk-ant-")) {
+                        updateConnDraft("openai", "provider", "claude");
+                        updateConnDraft("openai", "model", "claude-haiku-5-5");
+                      } else if (val.startsWith("AIza")) {
                         updateConnDraft("openai", "provider", "gemini");
                         updateConnDraft(
                           "openai",
@@ -2823,8 +2847,8 @@ export default function App() {
                   />
                   <input
                     type="text"
-                    placeholder="Modelo (gemini-3.5-flash-lite)"
-                    value={connDrafts.openai?.model || "gemini-3.5-flash-lite"}
+                    placeholder="Modelo (claude-haiku-5-5)"
+                    value={connDrafts.openai?.model || "claude-haiku-5-5"}
                     onChange={(e) =>
                       updateConnDraft("openai", "model", e.target.value)
                     }
@@ -2833,10 +2857,10 @@ export default function App() {
                   />
                 </div>
                 <p className="text-[11px] text-slate-500">
-                  Modelos gratuitos atuais no AI Studio:{" "}
-                  <strong>gemini-3.5-flash-lite</strong> (mais rápido e maior
-                  cota diária) ou <strong>gemini-3.8-flash</strong> (mais
-                  avançado).
+                  No Claude (<code>platform.claude.com</code>): use{" "}
+                  <strong>claude-haiku-5-5</strong> (ultrarrápido e super
+                  econômico) ou <strong>claude-sonnet-5-5</strong> (redação
+                  jurídica mais profunda).
                 </p>
                 {testResults.openai && (
                   <p
