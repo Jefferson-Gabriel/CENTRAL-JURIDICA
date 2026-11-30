@@ -88,12 +88,19 @@ export default function App() {
   const [editingApprovalText, setEditingApprovalText] = useState("");
   const [showConnectModal, setShowConnectModal] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [resetPasswordInput, setResetPasswordInput] = useState("");
+  const [confirmDeleteClientId, setConfirmDeleteClientId] = useState("");
+  const [confirmDeleteTxId, setConfirmDeleteTxId] = useState("");
   const [morningBriefPreview, setMorningBriefPreview] = useState("");
 
   // Rascunhos do modal "Vincular Contas"
   const [connDrafts, setConnDrafts] = useState({});
   const [testResults, setTestResults] = useState({});
   const wasConnectModalOpenRef = useRef(false);
+
+  // Controle para evitar que o sync de 15s apague textos em digitação
+  const settingsInitializedRef = useRef(false);
+  const cashInitializedRef = useRef(false);
 
   // Formulário SDR (CRM)
   const [sdrLeadName, setSdrLeadName] = useState("");
@@ -144,7 +151,7 @@ export default function App() {
   const notify = useCallback((msg) => {
     setToastMessage(msg);
     window.clearTimeout(window.__cjToastTimer);
-    window.__cjToastTimer = window.setTimeout(() => setToastMessage(""), 4200);
+    window.__cjToastTimer = window.setTimeout(() => setToastMessage(""), 4500);
   }, []);
 
   const handleLogout = useCallback(() => {
@@ -153,6 +160,8 @@ export default function App() {
     } catch {
       // ignora
     }
+    settingsInitializedRef.current = false;
+    cashInitializedRef.current = false;
     setToken("");
     setState(null);
     setServerError("");
@@ -191,7 +200,7 @@ export default function App() {
   );
 
   /**
-   * Busca o estado completo real no server.js.
+   * Busca o estado completo real no server.js sem sobrescrever textos em digitação.
    */
   const fetchServerState = useCallback(
     async (silent = false) => {
@@ -201,10 +210,19 @@ export default function App() {
         const data = await apiFetch("/api/state");
         setState(data);
         setServerError("");
-        setOpeningBalanceInput(String(data.morningCashCheck?.openingBalance ?? 0));
-        setMorningHourInput(String(data.settings?.morningBriefHour ?? 8));
-        setMaxCostInput(String(data.settings?.maxCostPerContract ?? 500));
-        setTrainingPromptInput(data.settings?.firmTrainingPrompt || "");
+
+        if (!cashInitializedRef.current) {
+          setOpeningBalanceInput(
+            String(data.morningCashCheck?.openingBalance ?? 0)
+          );
+          cashInitializedRef.current = true;
+        }
+        if (!settingsInitializedRef.current) {
+          setMorningHourInput(String(data.settings?.morningBriefHour ?? 8));
+          setMaxCostInput(String(data.settings?.maxCostPerContract ?? 500));
+          setTrainingPromptInput(data.settings?.firmTrainingPrompt || "");
+          settingsInitializedRef.current = true;
+        }
       } catch (err) {
         setServerError(
           err.message ||
@@ -227,7 +245,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [token, fetchServerState]);
 
-  // Atualiza rascunhos do modal apenas no momento em que ele é aberto (evita resetar durante o sync de 15s)
+  // Atualiza rascunhos do modal apenas no momento em que ele é aberto
   useEffect(() => {
     if (
       showConnectModal &&
@@ -273,6 +291,7 @@ export default function App() {
       setClientStageInput("");
       setClientDealValueInput("");
     }
+    setConfirmDeleteClientId("");
   }, [selectedClient]);
 
   // Login na Central Jurídica
@@ -324,7 +343,7 @@ export default function App() {
       notify(
         res.state.strictApprovalMode
           ? "Aprovação obrigatória ATIVADA: nada sai sem sua aprovação."
-          : "Modo de revisão flexível selecionado."
+          : "Modo Flex ATIVADO: envios e agendamentos diretos."
       );
     } catch (err) {
       notify(err.message);
@@ -343,6 +362,9 @@ export default function App() {
         }),
       });
       setState(res.state);
+      setMorningHourInput(String(res.state.settings?.morningBriefHour ?? 8));
+      setMaxCostInput(String(res.state.settings?.maxCostPerContract ?? 500));
+      setTrainingPromptInput(res.state.settings?.firmTrainingPrompt || "");
       notify("Treinamento do escritório e parâmetros salvos no servidor.");
     } catch (err) {
       notify(err.message);
@@ -407,7 +429,11 @@ export default function App() {
       setSdrLeadAdSource("");
       setSdrLeadSlot("");
       setSdrLeadSummary("");
-      notify("Lead qualificado pelo SDR de IA e enviado para aprovação!");
+      notify(
+        res.state.strictApprovalMode
+          ? "Lead qualificado pelo SDR de IA e enviado para aprovação!"
+          : "Lead registrado e atendido em Modo Flex."
+      );
     } catch (err) {
       notify(err.message);
     } finally {
@@ -429,6 +455,22 @@ export default function App() {
       });
       setState(res.state);
       notify("Etapa/valor do contrato atualizado no CRM.");
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleDeleteClient = async (clientId) => {
+    setBusyAction(`del-client-${clientId}`);
+    try {
+      const res = await apiFetch(`/api/clients/${clientId}`, {
+        method: "DELETE",
+      });
+      setState(res.state);
+      setConfirmDeleteClientId("");
+      notify("Contato removido do CRM.");
     } catch (err) {
       notify(err.message);
     } finally {
@@ -483,8 +525,13 @@ export default function App() {
         method: "POST",
       });
       setState(res.state);
+      const daysInfo = res.postSaleDays || 5;
+      const skippedInfo =
+        res.skippedByDays > 0
+          ? ` (${res.skippedByDays} cliente(s) ainda dentro do prazo de ${daysInfo} dias)`
+          : "";
       notify(
-        `Pós-Venda IA preparou ${res.queued} mensagem(ns) para aprovação.`
+        `Pós-Venda IA preparou ${res.queued} mensagem(ns) (prazo: ${daysInfo}d)${skippedInfo}.`
       );
     } catch (err) {
       notify(err.message);
@@ -589,7 +636,11 @@ export default function App() {
       setState(res.state);
       setCarouselTopic("");
       setCarouselNotes("");
-      notify("Carrossel de 6 slides (Ética OAB) criado e enviado para aprovação!");
+      notify(
+        res.state.strictApprovalMode
+          ? "Carrossel de 6 slides (Ética OAB) criado e enviado para aprovação!"
+          : "Carrossel de 6 slides (Ética OAB) gerado em Modo Flex."
+      );
     } catch (err) {
       notify(err.message);
     } finally {
@@ -607,10 +658,13 @@ export default function App() {
         }),
       });
       setState(res.state);
+      setOpeningBalanceInput(
+        String(res.state.morningCashCheck?.openingBalance ?? 0)
+      );
       notify(
         `Caixa da manhã conferido! ${
           res.result?.queuedCollections || 0
-        } cobrança(s) de atrasados na fila de aprovação.`
+        } cobrança(s) de atrasados na fila.`
       );
     } catch (err) {
       notify(err.message);
@@ -643,7 +697,9 @@ export default function App() {
       setTxDueDate("");
       notify(
         txType === "cobrança"
-          ? "Cobrança registrada e enviada para aprovação."
+          ? res.state.strictApprovalMode
+            ? "Cobrança registrada e enviada para aprovação."
+            : "Cobrança processada em Modo Flex."
           : "Lançamento registrado no caixa."
       );
     } catch (err) {
@@ -663,6 +719,22 @@ export default function App() {
       notify("Pagamento confirmado no caixa do dia!");
     } catch (err) {
       notify(err.message);
+    }
+  };
+
+  const handleDeleteTransaction = async (txId) => {
+    setBusyAction(`del-tx-${txId}`);
+    try {
+      const res = await apiFetch(`/api/transactions/${txId}`, {
+        method: "DELETE",
+      });
+      setState(res.state);
+      setConfirmDeleteTxId("");
+      notify("Lançamento financeiro removido.");
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setBusyAction("");
     }
   };
 
@@ -732,12 +804,24 @@ export default function App() {
   };
 
   const handleResetBase = async () => {
+    if (!resetPasswordInput.trim()) {
+      notify("Digite a senha da Dra. Jancieli para confirmar a limpeza.");
+      return;
+    }
     setBusyAction("reset");
     try {
-      const res = await apiFetch("/api/reset", { method: "POST" });
+      const res = await apiFetch("/api/reset", {
+        method: "POST",
+        body: JSON.stringify({ password: resetPasswordInput }),
+      });
       setState(res.state);
       setConfirmReset(false);
+      setResetPasswordInput("");
       setMorningBriefPreview("");
+      setOpeningBalanceInput("0");
+      setMorningHourInput(String(res.state.settings?.morningBriefHour ?? 8));
+      setMaxCostInput(String(res.state.settings?.maxCostPerContract ?? 500));
+      setTrainingPromptInput(res.state.settings?.firmTrainingPrompt || "");
       notify("Dados operacionais limpos (vínculos de contas preservados).");
     } catch (err) {
       notify(err.message);
@@ -782,16 +866,13 @@ export default function App() {
     }
   };
 
+  // Testa o rascunho no servidor sem sobrescrever credenciais válidas caso falhe
   const handleTestConnection = async (key) => {
     setBusyAction(`test-${key}`);
     try {
-      const fields = { ...(connDrafts[key] || {}) };
-      await apiFetch("/api/connections", {
-        method: "POST",
-        body: JSON.stringify({ key, fields }),
-      });
       const res = await apiFetch(`/api/connections/${key}/test`, {
         method: "POST",
+        body: JSON.stringify({ fields: connDrafts[key] || {} }),
       });
       if (res.state) {
         setState(res.state);
@@ -1056,9 +1137,17 @@ export default function App() {
                   <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 truncate">
                     {state.firmName}
                   </h1>
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 text-xs font-medium text-amber-800">
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+                      state.strictApprovalMode
+                        ? "bg-amber-50 border-amber-200 text-amber-800"
+                        : "bg-sky-50 border-sky-200 text-sky-800"
+                    }`}
+                  >
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    Nada sai sem sua aprovação
+                    {state.strictApprovalMode
+                      ? "Nada sai sem sua aprovação"
+                      : "Modo Flex: envios diretos"}
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 truncate">
@@ -1196,8 +1285,9 @@ export default function App() {
                     {state.lawyerName} — Central Operacional Integrada
                   </h2>
                   <p className="text-sm text-slate-600">
-                    Todos os 6 agentes conectados ao servidor. Qualquer envio
-                    externo só sai após a sua aprovação.
+                    {state.strictApprovalMode
+                      ? "Todos os 6 agentes conectados ao servidor. Qualquer envio externo só sai após a sua aprovação."
+                      : "Modo Flex ativo: respostas, agendamentos e cobranças estão configurados para envio direto."}
                   </p>
                 </div>
 
@@ -1593,7 +1683,7 @@ export default function App() {
                   <span>
                     {busyAction === "pos-venda"
                       ? "Analisando..."
-                      : "Rodar Pós-Venda IA"}
+                      : `Rodar Pós-Venda IA (${state.settings?.postSaleDays || 5}d)`}
                   </span>
                 </button>
               </div>
@@ -1738,10 +1828,50 @@ export default function App() {
                             {selectedClient.adSource}
                           </p>
                         </div>
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-3 py-1 text-xs font-medium text-amber-800">
-                          <Calendar className="h-3.5 w-3.5" />
-                          <span>{selectedClient.proposedSlot}</span>
-                        </span>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-3 py-1 text-xs font-medium text-amber-800">
+                            <Calendar className="h-3.5 w-3.5" />
+                            <span>{selectedClient.proposedSlot}</span>
+                          </span>
+
+                          {confirmDeleteClientId !== selectedClient.id ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmDeleteClientId(selectedClient.id)
+                              }
+                              title="Excluir este contato do CRM"
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Excluir</span>
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={
+                                  busyAction ===
+                                  `del-client-${selectedClient.id}`
+                                }
+                                onClick={() =>
+                                  handleDeleteClient(selectedClient.id)
+                                }
+                                className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                              >
+                                Confirmar Exclusão
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteClientId("")}
+                                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 cursor-pointer"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
 
                       <form
@@ -2423,6 +2553,34 @@ export default function App() {
                           Dar Baixa
                         </button>
                       )}
+                      {confirmDeleteTxId !== tx.id ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteTxId(tx.id)}
+                          title="Excluir lançamento"
+                          className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={busyAction === `del-tx-${tx.id}`}
+                            onClick={() => handleDeleteTransaction(tx.id)}
+                            className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                          >
+                            Excluir
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteTxId("")}
+                            className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 cursor-pointer"
+                          >
+                            Não
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -2451,14 +2609,24 @@ export default function App() {
                 {!confirmReset ? (
                   <button
                     type="button"
-                    onClick={() => setConfirmReset(true)}
+                    onClick={() => {
+                      setConfirmReset(true);
+                      setResetPasswordInput("");
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>Limpar Dados</span>
                   </button>
                 ) : (
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      type="password"
+                      placeholder="Senha da Dra. Jancieli"
+                      value={resetPasswordInput}
+                      onChange={(e) => setResetPasswordInput(e.target.value)}
+                      className="w-40 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs focus:border-rose-600 focus:outline-none"
+                    />
                     <button
                       type="button"
                       disabled={busyAction === "reset"}
@@ -2469,7 +2637,10 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmReset(false)}
+                      onClick={() => {
+                        setConfirmReset(false);
+                        setResetPasswordInput("");
+                      }}
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 cursor-pointer"
                     >
                       Cancelar
@@ -2663,7 +2834,7 @@ export default function App() {
                 </h2>
                 <p className="text-xs text-slate-500">
                   As credenciais são salvas direto no seu servidor (server.js).
-                  Use "Testar Conexão" para confirmar que a conta respondeu.
+                  Use "Testar Conexão" para validar antes de salvar.
                 </p>
               </div>
               <button
@@ -2800,6 +2971,20 @@ export default function App() {
                     onKeyDown={(e) => handleConnEnter(e, "whatsappBusinessApi")}
                     className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
                   />
+                  <input
+                    type="password"
+                    placeholder="App Secret da Meta (opc. p/ validar assinatura)"
+                    value={connDrafts.whatsappBusinessApi?.appSecret || ""}
+                    onChange={(e) =>
+                      updateConnDraft(
+                        "whatsappBusinessApi",
+                        "appSecret",
+                        e.target.value
+                      )
+                    }
+                    onKeyDown={(e) => handleConnEnter(e, "whatsappBusinessApi")}
+                    className="sm:col-span-2 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
+                  />
                 </div>
                 {testResults.whatsappBusinessApi && (
                   <p
@@ -2873,7 +3058,7 @@ export default function App() {
                       const defaultModels = {
                         claude: "claude-haiku-5-5",
                         apinex: "free/claude-sonnet-4.6",
-                        gemini: "gemini-3.5-flash-lite",
+                        gemini: "gemini-2.5-flash",
                         groq: "llama-3.3-70b-versatile",
                         openai: "gpt-4o-mini",
                       };
@@ -2908,6 +3093,7 @@ export default function App() {
                     value={connDrafts.openai?.apiKey || ""}
                     onChange={(e) => {
                       const val = e.target.value;
+                      const currentProv = connDrafts.openai?.provider || "claude";
                       updateConnDraft("openai", "apiKey", val);
                       if (val.startsWith("sk-ant-")) {
                         updateConnDraft("openai", "provider", "claude");
@@ -2921,11 +3107,7 @@ export default function App() {
                         );
                       } else if (val.startsWith("AIza")) {
                         updateConnDraft("openai", "provider", "gemini");
-                        updateConnDraft(
-                          "openai",
-                          "model",
-                          "gemini-3.5-flash-lite"
-                        );
+                        updateConnDraft("openai", "model", "gemini-2.5-flash");
                       } else if (val.startsWith("gsk_")) {
                         updateConnDraft("openai", "provider", "groq");
                         updateConnDraft(
@@ -2933,7 +3115,10 @@ export default function App() {
                           "model",
                           "llama-3.3-70b-versatile"
                         );
-                      } else if (val.startsWith("sk-")) {
+                      } else if (
+                        val.startsWith("sk-") &&
+                        currentProv !== "apinex"
+                      ) {
                         updateConnDraft("openai", "provider", "openai");
                         updateConnDraft("openai", "model", "gpt-4o-mini");
                       }
@@ -2943,8 +3128,8 @@ export default function App() {
                   />
                   <input
                     type="text"
-                    placeholder="Modelo (claude-haiku-5-5) *"
-                    value={connDrafts.openai?.model || "claude-haiku-5-5"}
+                    placeholder="Modelo *"
+                    value={connDrafts.openai?.model ?? ""}
                     onChange={(e) =>
                       updateConnDraft("openai", "model", e.target.value)
                     }
@@ -2953,10 +3138,10 @@ export default function App() {
                   />
                 </div>
                 <p className="text-[11px] text-slate-500">
-                  No <strong>Claude</strong>: <code>claude-haiku-5-5</code> | No{" "}
-                  <strong>APInex</strong> (com check-in diário):{" "}
-                  <code>free/claude-sonnet-4.6</code> ou{" "}
-                  <code>free/gpt-6-luna</code>.
+                  <strong>Claude:</strong> <code>claude-haiku-5-5</code> |{" "}
+                  <strong>APInex:</strong> <code>free/claude-sonnet-4.6</code>{" "}
+                  ou <code>free/gpt-6-luna</code> | <strong>Gemini:</strong>{" "}
+                  <code>gemini-2.5-flash</code>.
                 </p>
                 {testResults.openai && (
                   <p
