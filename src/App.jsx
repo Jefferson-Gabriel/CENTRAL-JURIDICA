@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   LayoutDashboard,
   MessageSquare,
@@ -93,6 +93,7 @@ export default function App() {
   // Rascunhos do modal "Vincular Contas"
   const [connDrafts, setConnDrafts] = useState({});
   const [testResults, setTestResults] = useState({});
+  const wasConnectModalOpenRef = useRef(false);
 
   // Formulário SDR (CRM)
   const [sdrLeadName, setSdrLeadName] = useState("");
@@ -226,9 +227,13 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [token, fetchServerState]);
 
-  // Atualiza rascunhos do modal quando abrir
+  // Atualiza rascunhos do modal apenas no momento em que ele é aberto (evita resetar durante o sync de 15s)
   useEffect(() => {
-    if (showConnectModal && state?.connections) {
+    if (
+      showConnectModal &&
+      !wasConnectModalOpenRef.current &&
+      state?.connections
+    ) {
       setConnDrafts({
         whatsappBusinessApi: { ...state.connections.whatsappBusinessApi },
         googleCalendar: { ...state.connections.googleCalendar },
@@ -237,6 +242,7 @@ export default function App() {
         openai: { ...state.connections.openai },
       });
     }
+    wasConnectModalOpenRef.current = showConnectModal;
   }, [showConnectModal, state]);
 
   // Mantém seleção de cliente consistente
