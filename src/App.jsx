@@ -2745,12 +2745,12 @@ export default function App() {
                 )}
               </div>
 
-              {/* 2. Motor de IA (Claude / Gemini / Groq / OpenAI) */}
+              {/* 2. Motor de IA (Claude / APInex / Gemini / Groq / OpenAI) */}
               <div className="rounded-xl border border-slate-200 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-sm font-bold text-slate-900">
-                      2. Motor de IA (Claude Anthropic / Gemini / Groq / OpenAI)
+                      2. Motor de IA (Claude / APInex / Gemini / Groq / OpenAI)
                     </div>
                     <div className="text-xs text-slate-500">
                       Status: {state.connections.openai?.lastSync}
@@ -2787,6 +2787,7 @@ export default function App() {
                       const nextProv = e.target.value;
                       const defaultModels = {
                         claude: "claude-haiku-5-5",
+                        apinex: "free/claude-sonnet-4.6",
                         gemini: "gemini-3.5-flash-lite",
                         groq: "llama-3.3-70b-versatile",
                         openai: "gpt-4o-mini",
@@ -2801,6 +2802,7 @@ export default function App() {
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
                   >
                     <option value="claude">Claude (Anthropic)</option>
+                    <option value="apinex">APInex (Check-in Grátis)</option>
                     <option value="gemini">Google Gemini (Grátis)</option>
                     <option value="groq">Groq (Grátis + OAB)</option>
                     <option value="openai">OpenAI (ChatGPT)</option>
@@ -2810,6 +2812,8 @@ export default function App() {
                     placeholder={
                       (connDrafts.openai?.provider || "claude") === "claude"
                         ? "Claude API Key (sk-ant-...)"
+                        : (connDrafts.openai?.provider || "claude") === "apinex"
+                        ? "APInex API Key (sk-apx-...)"
                         : (connDrafts.openai?.provider || "claude") === "groq"
                         ? "Groq API Key (gsk_...)"
                         : (connDrafts.openai?.provider || "claude") === "openai"
@@ -2823,6 +2827,13 @@ export default function App() {
                       if (val.startsWith("sk-ant-")) {
                         updateConnDraft("openai", "provider", "claude");
                         updateConnDraft("openai", "model", "claude-haiku-5-5");
+                      } else if (val.startsWith("sk-apx-")) {
+                        updateConnDraft("openai", "provider", "apinex");
+                        updateConnDraft(
+                          "openai",
+                          "model",
+                          "free/claude-sonnet-4.6"
+                        );
                       } else if (val.startsWith("AIza")) {
                         updateConnDraft("openai", "provider", "gemini");
                         updateConnDraft(
@@ -2857,10 +2868,10 @@ export default function App() {
                   />
                 </div>
                 <p className="text-[11px] text-slate-500">
-                  No Claude (<code>platform.claude.com</code>): use{" "}
-                  <strong>claude-haiku-5-5</strong> (ultrarrápido e super
-                  econômico) ou <strong>claude-sonnet-5-5</strong> (redação
-                  jurídica mais profunda).
+                  No <strong>Claude</strong>: <code>claude-haiku-5-5</code> | No{" "}
+                  <strong>APInex</strong> (com check-in diário):{" "}
+                  <code>free/claude-sonnet-4.6</code> ou{" "}
+                  <code>free/gpt-6-luna</code>.
                 </p>
                 {testResults.openai && (
                   <p
