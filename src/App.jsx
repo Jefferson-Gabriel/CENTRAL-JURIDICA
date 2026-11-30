@@ -26,6 +26,15 @@ import {
   Server,
   AlertCircle,
   Sliders,
+  FileText,
+  Upload,
+  Search,
+  Download,
+  Copy,
+  Shield,
+  Zap,
+  Layers,
+  StopCircle,
 } from "lucide-react";
 
 const TOKEN_KEY = "cj_jancieli_auth_token_v1";
@@ -58,6 +67,360 @@ function formatBRL(value) {
     style: "currency",
     currency: "BRL",
   });
+}
+
+/* ============================================================================
+   MOTOR LOCAL DE EXTRAÇÃO, LIMPEZA E TRIAGEM ECONÔMICA DE PDFs (200-400+ PÁGS)
+   Roda 100% no navegador da Dra. Jancieli para não sobrecarregar Vercel/Render/Supabase.
+============================================================================ */
+
+const PT_STOPWORDS = new Set([
+  "a", "o", "as", "os", "de", "do", "da", "dos", "das", "em", "no", "na",
+  "nos", "nas", "um", "uma", "uns", "umas", "para", "por", "com", "sem",
+  "que", "se", "ao", "aos", "pelo", "pela", "pelos", "pelas", "sobre",
+  "entre", "ate", "como", "mais", "menos", "muito", "muita", "foi", "ser",
+  "sao", "esta", "este", "essa", "esse", "isso", "isto", "qual", "quais",
+  "quem", "onde", "quando", "porque", "nao", "sim", "mas", "ou", "e", "ja",
+  "ter", "tem", "tinha", "foram", "sera", "pode", "podem", "seu", "sua",
+  "seus", "suas", "processo", "autos", "pagina", "paginas", "folha", "folhas",
+]);
+
+function normalizeSearchStr(str) {
+  return String(str || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
+/**
+ * Carrega PDF.js sob demanda (via CDN) sem exigir novas bibliotecas no package.json.
+ */
+function loadPdfJsLibrary() {
+  if (typeof window === "undefined") {
+    return Promise.reject(new Error("Ambiente sem navegador."));
+  }
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+
+  const cdnPairs = [
+    {
+      lib: "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js",
+      worker:
+        "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js",
+    },
+    {
+      lib: "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js",
+      worker:
+        "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js",
+    },
+  ];
+
+  const tryLoad = (index) =>
+    new Promise((resolve, reject) => {
+      if (index >= cdnPairs.length) {
+        reject(
+          new Error(
+            "Não foi possível carregar o leitor local de PDF. Verifique sua conexão com a internet."
+          )
+        );
+        return;
+      }
+      const pair = cdnPairs[index];
+      const script = document.createElement("script");
+      script.src = pair.lib;
+      script.async = true;
+      script.onload = () => {
+        if (window.pdfjsLib) {
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = pair.worker;
+          resolve(window.pdfjsLib);
+        } else {
+          tryLoad(index + 1).then(resolve).catch(reject);
+        }
+      };
+      script.onerror = () => {
+        tryLoad(index + 1).then(resolve).catch(reject);
+      };
+      document.head.appendChild(script);
+    });
+
+  return tryLoad(0);
+}
+
+/**
+ * Limpa cabeçalhos repetitivos, rodapés e assinaturas digitais de PJe / e-SAJ / Projudi / eProc.
+ */
+function cleanAndProcessExtractedPages(rawPages, anonymizeLgpd) {
+  const totalPages = rawPages.length;
+  const lineFreq = new Map();
+
+  // Conta frequência de linhas curtas que se repetem em muitas páginas (cabeçalhos/rodapés)
+  for (const p of rawPages) {
+    const uniqueLines = new Set(
+      String(p.rawText || "")
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.length >= 6 && l.length <= 130)
+    );
+    for (const line of uniqueLines) {
+      const key = line.replace(/\d+/g, "#");
+      lineFreq.set(key, (lineFreq.get(key) || 0) + 1);
+    }
+  }
+
+  const repeatThreshold = Math.max(4, Math.floor(totalPages * 0.25));
+  const boilerplatePatterns = [
+    /^assinado eletronicamente por[:\s].*/i,
+    /^documento assinado digitalmente.*/i,
+    /^n[uú]mero do documento[:\s].*/i,
+    /^n[uú]m\.\s*\d+\s*-\s*p[aá]g\.\s*\d+/i,
+    /^p[aá]gina\s*\d+\s*(de|\/)\s*\d+$/i,
+    /^fls?\.\s*\d+$/i,
+    /^para conferir o original.*$/i,
+    /^este documento [eé] c[oó]pia do original.*$/i,
+    /^c[oó]digo de verifica[çc][aã]o[:\s].*/i,
+    /^chave de acesso[:\s].*/i,
+    /^mp\s*2\.200-2\/2001.*/i,
+    /^https?:\/\/\S*(pje|esaj|projudi|eproc|tj[a-z]{2}|trt\d*|trf\d*)\S*/i,
+  ];
+
+  let rawChars = 0;
+  let cleanedChars = 0;
+  const scannedPageNumbers = [];
+
+  const pages = rawPages.map((p) => {
+    const raw = String(p.rawText || "");
+    rawChars += raw.length;
+
+    const lines = raw.split("\n");
+    const keptLines = [];
+    for (const rawLine of lines) {
+      const trimmed = rawLine.replace(/\s+/g, " ").trim();
+      if (!trimmed) continue;
+      if (boilerplatePatterns.some((rx) => rx.test(trimmed))) continue;
+      const freqKey = trimmed.replace(/\d+/g, "#");
+      if (trimmed.length <= 130 && (lineFreq.get(freqKey) || 0) >= repeatThreshold) {
+        continue;
+      }
+      keptLines.push(trimmed);
+    }
+
+    let text = keptLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+
+    if (anonymizeLgpd && text) {
+      // Mascara CPF, CNPJ, e-mails e telefones, preservando o número CNJ do processo
+      text = text
+        .replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g, "[CPF-OCULTO]")
+        .replace(/\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g, "[CNPJ-OCULTO]")
+        .replace(
+          /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,
+          "[EMAIL-OCULTO]"
+        )
+        .replace(
+          /(?:\+?55\s?)?(?:\(?\d{2}\)?\s?)(?:9?\d{4}[-\s]?\d{4})\b/g,
+          "[TEL-OCULTO]"
+        );
+    }
+
+    cleanedChars += text.length;
+    const isScanned = text.length < 40;
+    if (isScanned) scannedPageNumbers.push(p.page);
+
+    return {
+      page: p.page,
+      text,
+      isScanned,
+      score: scoreLegalPageRelevance(p.page, totalPages, text),
+    };
+  });
+
+  const charsSavedPct =
+    rawChars > 0
+      ? Math.max(0, Math.min(95, Math.round(((rawChars - cleanedChars) / rawChars) * 100)))
+      : 0;
+
+  return {
+    pages,
+    totalPages,
+    rawChars,
+    cleanedChars,
+    charsSavedPct,
+    scannedPageNumbers,
+  };
+}
+
+/**
+ * Pontua localmente cada página para o Modo Ultra-Econômico priorizar peças decisivas.
+ */
+function scoreLegalPageRelevance(pageNum, totalPages, text) {
+  if (!text || text.length < 40) return -100;
+  const norm = normalizeSearchStr(text);
+  let score = 0;
+
+  // Início (petição inicial / capa) e final (sentença / decisões recentes) sempre têm prioridade
+  if (pageNum <= 8) score += 28;
+  if (pageNum > Math.max(8, totalPages - 12)) score += 26;
+
+  const highValueTerms = [
+    ["sentenca", 26],
+    ["dispositivo", 24],
+    ["julgo procedente", 28],
+    ["julgo improcedente", 28],
+    ["parcialmente procedente", 28],
+    ["acordao", 24],
+    ["decisao", 16],
+    ["despacho", 12],
+    ["tutela", 16],
+    ["liminar", 16],
+    ["peticao inicial", 22],
+    ["contestacao", 20],
+    ["replica", 16],
+    ["embargos", 18],
+    ["recurso", 16],
+    ["apelacao", 16],
+    ["agravo", 16],
+    ["laudo pericial", 22],
+    ["pericia", 15],
+    ["audiencia", 15],
+    ["depoimento", 15],
+    ["testemunha", 14],
+    ["liquidacao", 16],
+    ["calculo", 12],
+    ["homologo", 18],
+    ["condeno", 20],
+    ["prescricao", 18],
+    ["decadencia", 18],
+    ["valor da causa", 16],
+    ["dos pedidos", 18],
+    ["requer a", 12],
+    ["intimacao", 10],
+    ["prazo", 10],
+  ];
+
+  const bureaucracyTerms = [
+    ["procuracao ad judicia", -16],
+    ["substabelecimento", -16],
+    ["comprovante de residencia", -16],
+    ["aviso de recebimento", -14],
+    ["guia de recolhimento", -14],
+    ["certidao de publicacao", -10],
+    ["termo de juntada", -10],
+    ["fatura de energia", -14],
+    ["extrato bancario", -6],
+  ];
+
+  for (const [term, weight] of highValueTerms) {
+    if (norm.includes(term)) score += weight;
+  }
+  for (const [term, weight] of bureaucracyTerms) {
+    if (norm.includes(term)) score += weight;
+  }
+
+  return score;
+}
+
+/**
+ * Monta blocos econômicos (~26 mil caracteres cada) conforme o modo escolhido.
+ */
+function buildAnalysisChunks(pages, mode = "economy") {
+  const usefulPages = pages.filter((p) => !p.isScanned && p.text.length >= 40);
+  if (usefulPages.length === 0) return { chunks: [], selectedPagesCount: 0, totalChars: 0 };
+
+  let chosenPages = usefulPages;
+
+  if (mode === "economy") {
+    // Seleciona páginas de maior relevância jurídica até o teto ultra-econômico (~115k chars ≈ 28k-35k tokens)
+    const MAX_ECONOMY_CHARS = 115000;
+    const ranked = [...usefulPages].sort((a, b) => b.score - a.score || a.page - b.page);
+    const picked = [];
+    let accChars = 0;
+    for (const p of ranked) {
+      if (accChars + p.text.length > MAX_ECONOMY_CHARS && picked.length >= 12) {
+        continue;
+      }
+      picked.push(p);
+      accChars += p.text.length;
+      if (accChars >= MAX_ECONOMY_CHARS) break;
+    }
+    chosenPages = picked.sort((a, b) => a.page - b.page);
+  }
+
+  const MAX_CHUNK_CHARS = 26000;
+  const chunks = [];
+  let currentParts = [];
+  let currentChars = 0;
+  let startPage = null;
+  let endPage = null;
+
+  for (const p of chosenPages) {
+    const pageBlock = `[PÁGINA ${p.page}]\n${p.text.slice(0, 12000)}\n`;
+    if (currentChars + pageBlock.length > MAX_CHUNK_CHARS && currentParts.length > 0) {
+      chunks.push({
+        pageRange: startPage === endPage ? `${startPage}` : `${startPage}-${endPage}`,
+        text: currentParts.join("\n"),
+      });
+      currentParts = [];
+      currentChars = 0;
+      startPage = null;
+      endPage = null;
+    }
+    if (startPage === null) startPage = p.page;
+    endPage = p.page;
+    currentParts.push(pageBlock);
+    currentChars += pageBlock.length;
+  }
+
+  if (currentParts.length > 0) {
+    chunks.push({
+      pageRange: startPage === endPage ? `${startPage}` : `${startPage}-${endPage}`,
+      text: currentParts.join("\n"),
+    });
+  }
+
+  const totalChars = chunks.reduce((acc, c) => acc + c.text.length, 0);
+  return { chunks, selectedPagesCount: chosenPages.length, totalChars };
+}
+
+/**
+ * Busca local (RAG no navegador) para responder perguntas enviando apenas as 8 páginas mais relevantes.
+ */
+function findRelevantPagesLocal(pages, question, maxPages = 8) {
+  if (!Array.isArray(pages) || pages.length === 0) return [];
+  const normQ = normalizeSearchStr(question);
+  const tokens = Array.from(
+    new Set(
+      normQ
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 3 && !PT_STOPWORDS.has(w))
+    )
+  );
+  if (tokens.length === 0) return [];
+
+  const scored = [];
+  for (const p of pages) {
+    if (p.isScanned || !p.text) continue;
+    const normT = normalizeSearchStr(p.text);
+    let score = 0;
+    for (const tk of tokens) {
+      if (normT.includes(tk)) {
+        const occurrences = normT.split(tk).length - 1;
+        score += 4 + Math.min(occurrences, 6);
+      }
+    }
+    if (score > 0) {
+      scored.push({ page: p.page, text: p.text, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.page - b.page);
+  return scored.slice(0, maxPages).sort((a, b) => a.page - b.page);
+}
+
+/**
+ * Estima custo aproximado em reais no Claude Haiku 5.5 apenas como referência prática.
+ */
+function estimateHaikuCostBRL(tokens) {
+  const usd = (Number(tokens || 0) / 1_000_000) * 0.55;
+  const brl = usd * 6.0;
+  return brl < 0.01 ? "R$ 0,01" : formatBRL(brl);
 }
 
 export default function App() {
@@ -147,6 +510,27 @@ export default function App() {
   const [routineTime, setRoutineTime] = useState("");
   const [routineTitle, setRoutineTitle] = useState("");
   const [routineOwner, setRoutineOwner] = useState("Assistente Pessoal");
+
+  // Analisador Econômico de Processos PDF (200 a 400+ páginas)
+  const [pdfDocData, setPdfDocData] = useState(null); // { fileName, rawPages, pages, totalPages, rawChars, cleanedChars, charsSavedPct, scannedPageNumbers }
+  const [pdfExtracting, setPdfExtracting] = useState(false);
+  const [pdfExtractProgress, setPdfExtractProgress] = useState({ current: 0, total: 0 });
+  const [pdfAnonymizeLgpd, setPdfAnonymizeLgpd] = useState(true);
+  const [pdfMode, setPdfMode] = useState("economy"); // "economy" | "full"
+  const [pdfFocusArea, setPdfFocusArea] = useState("Análise Jurídica Geral");
+  const [pdfCustomInstruction, setPdfCustomInstruction] = useState("");
+  const [pdfAnalyzing, setPdfAnalyzing] = useState(false);
+  const [pdfAnalyzeProgress, setPdfAnalyzeProgress] = useState({
+    stage: "",
+    current: 0,
+    total: 0,
+    tokensSoFar: 0,
+  });
+  const [selectedAnalysisId, setSelectedAnalysisId] = useState("");
+  const [processQuestion, setProcessQuestion] = useState("");
+  const [askingProcess, setAskingProcess] = useState(false);
+  const [confirmDeleteAnalysisId, setConfirmDeleteAnalysisId] = useState("");
+  const pdfAbortRef = useRef(false);
 
   const notify = useCallback((msg) => {
     setToastMessage(msg);
@@ -783,6 +1167,363 @@ export default function App() {
     }
   };
 
+  /* =========================================================================
+     ANALISADOR ECONÔMICO DE PROCESSOS PDF (EXTRAÇÃO LOCAL + MAP-REDUCE + RAG)
+  ========================================================================= */
+
+  const handlePdfFileSelect = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = "";
+
+    setPdfExtracting(true);
+    setPdfExtractProgress({ current: 0, total: 0 });
+
+    try {
+      const isTxt =
+        file.name.toLowerCase().endsWith(".txt") || file.type === "text/plain";
+      let rawPages = [];
+
+      if (isTxt) {
+        const fullTxt = await file.text();
+        // Divide texto puro em blocos virtuais de ~3.000 caracteres por página
+        const pageSize = 3000;
+        const count = Math.max(1, Math.ceil(fullTxt.length / pageSize));
+        for (let i = 0; i < count; i += 1) {
+          rawPages.push({
+            page: i + 1,
+            rawText: fullTxt.slice(i * pageSize, (i + 1) * pageSize),
+          });
+        }
+        setPdfExtractProgress({ current: count, total: count });
+      } else {
+        const pdfjsLib = await loadPdfJsLibrary();
+        const arrayBuffer = await file.arrayBuffer();
+        const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+        const pdf = await loadingTask.promise;
+        const numPages = pdf.numPages;
+        setPdfExtractProgress({ current: 0, total: numPages });
+
+        for (let pageNum = 1; pageNum <= numPages; pageNum += 1) {
+          const page = await pdf.getPage(pageNum);
+          const content = await page.getTextContent();
+          const lines = [];
+          let lastY = null;
+          let currentLine = [];
+
+          for (const item of content.items) {
+            const str = String(item.str || "");
+            const y = item.transform ? Math.round(item.transform[5]) : null;
+            if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+              lines.push(currentLine.join(" ").trim());
+              currentLine = [];
+            }
+            if (str) currentLine.push(str);
+            if (y !== null) lastY = y;
+          }
+          if (currentLine.length > 0) {
+            lines.push(currentLine.join(" ").trim());
+          }
+
+          rawPages.push({
+            page: pageNum,
+            rawText: lines.filter(Boolean).join("\n"),
+          });
+
+          if (pageNum % 6 === 0 || pageNum === numPages) {
+            setPdfExtractProgress({ current: pageNum, total: numPages });
+            // Libera a thread principal para manter o navegador fluido em PDFs de 400+ páginas
+            await new Promise((r) => window.setTimeout(r, 0));
+          }
+        }
+      }
+
+      const processed = cleanAndProcessExtractedPages(rawPages, pdfAnonymizeLgpd);
+      setPdfDocData({
+        fileName: file.name,
+        fileSizeMB: (file.size / (1024 * 1024)).toFixed(1),
+        rawPages,
+        ...processed,
+      });
+
+      const usefulCount = processed.totalPages - processed.scannedPageNumbers.length;
+      if (usefulCount === 0) {
+        notify(
+          "Atenção: este PDF parece ser 100% escaneado como imagem (sem texto selecionável). Passe em um OCR antes de analisar."
+        );
+      } else {
+        notify(
+          `Texto extraído localmente (${processed.totalPages} págs • ${processed.charsSavedPct}% de lixo processual removido)!`
+        );
+      }
+    } catch (err) {
+      notify(err?.message || "Erro ao ler o arquivo PDF no navegador.");
+    } finally {
+      setPdfExtracting(false);
+    }
+  };
+
+  const handleTogglePdfAnonymize = () => {
+    const nextVal = !pdfAnonymizeLgpd;
+    setPdfAnonymizeLgpd(nextVal);
+    if (pdfDocData?.rawPages) {
+      const reprocessed = cleanAndProcessExtractedPages(
+        pdfDocData.rawPages,
+        nextVal
+      );
+      setPdfDocData((prev) => ({
+        ...prev,
+        ...reprocessed,
+      }));
+    }
+  };
+
+  const handleCancelProcessAnalysis = () => {
+    pdfAbortRef.current = true;
+    notify("Cancelando análise após o bloco atual...");
+  };
+
+  const handleStartProcessAnalysis = async () => {
+    if (!pdfDocData) return;
+    const { chunks, selectedPagesCount } = buildAnalysisChunks(
+      pdfDocData.pages,
+      pdfMode
+    );
+    if (chunks.length === 0) {
+      notify(
+        "Nenhuma página com texto legível foi encontrada. Se o PDF for escaneado (imagem), rode um OCR primeiro."
+      );
+      return;
+    }
+
+    pdfAbortRef.current = false;
+    setPdfAnalyzing(true);
+    setPdfAnalyzeProgress({
+      stage: "Preparando blocos econômicos...",
+      current: 0,
+      total: chunks.length,
+      tokensSoFar: 0,
+    });
+
+    const chunkSummaries = [];
+    let totalIn = 0;
+    let totalOut = 0;
+    const currentProvider = state?.connections?.openai?.provider || "claude";
+    // Pausa segura entre blocos para nunca tomar bloqueio de taxa (15 req/min no APInex/Gemini grátis)
+    const paceMs =
+      currentProvider === "apinex" || currentProvider === "gemini" ? 4200 : 1400;
+
+    try {
+      for (let i = 0; i < chunks.length; i += 1) {
+        if (pdfAbortRef.current) {
+          notify("Análise interrompida pela usuária.");
+          return;
+        }
+
+        const chunk = chunks[i];
+        setPdfAnalyzeProgress({
+          stage: `Lendo bloco ${i + 1} de ${chunks.length} (Págs. ${chunk.pageRange})...`,
+          current: i + 1,
+          total: chunks.length,
+          tokensSoFar: totalIn + totalOut,
+        });
+
+        let attempt = 0;
+        let chunkRes = null;
+        while (attempt < 3) {
+          try {
+            chunkRes = await apiFetch("/api/process/analyze-chunk", {
+              method: "POST",
+              body: JSON.stringify({
+                fileName: pdfDocData.fileName,
+                chunkIndex: i + 1,
+                totalChunks: chunks.length,
+                pageRange: chunk.pageRange,
+                text: chunk.text,
+                focusArea: pdfFocusArea,
+                customInstruction: pdfCustomInstruction.trim(),
+              }),
+            });
+            break;
+          } catch (err) {
+            attempt += 1;
+            const isRate = /429|rate|limit|timeout|503|502/i.test(err.message || "");
+            if (attempt >= 3 || !isRate || pdfAbortRef.current) {
+              throw err;
+            }
+            const waitSec = attempt * 12;
+            setPdfAnalyzeProgress({
+              stage: `Limite de velocidade da IA — aguardando ${waitSec}s para retomar bloco ${i + 1}...`,
+              current: i + 1,
+              total: chunks.length,
+              tokensSoFar: totalIn + totalOut,
+            });
+            await new Promise((r) => window.setTimeout(r, waitSec * 1000));
+          }
+        }
+
+        if (chunkRes?.ok) {
+          totalIn += Number(chunkRes.usage?.inputTokens || 0);
+          totalOut += Number(chunkRes.usage?.outputTokens || 0);
+          chunkSummaries.push({
+            pageRange: chunk.pageRange,
+            summary: chunkRes.summary,
+          });
+        }
+
+        if (i < chunks.length - 1 && !pdfAbortRef.current) {
+          await new Promise((r) => window.setTimeout(r, paceMs));
+        }
+      }
+
+      if (pdfAbortRef.current) {
+        notify("Análise interrompida antes da consolidação final.");
+        return;
+      }
+
+      setPdfAnalyzeProgress({
+        stage: "Consolidando Dossiê Jurídico final com citações de páginas...",
+        current: chunks.length,
+        total: chunks.length,
+        tokensSoFar: totalIn + totalOut,
+      });
+
+      const finalRes = await apiFetch("/api/process/consolidate", {
+        method: "POST",
+        body: JSON.stringify({
+          fileName: pdfDocData.fileName,
+          totalPages: pdfDocData.totalPages,
+          analyzedPages: selectedPagesCount,
+          scannedPages: pdfDocData.scannedPageNumbers.length,
+          mode: pdfMode,
+          focusArea: pdfFocusArea,
+          customInstruction: pdfCustomInstruction.trim(),
+          chunkSummaries,
+          tokenStats: {
+            inputTokens: totalIn,
+            outputTokens: totalOut,
+            charsSavedPct: pdfDocData.charsSavedPct,
+          },
+        }),
+      });
+
+      if (finalRes.state) setState(finalRes.state);
+      if (finalRes.record?.id) setSelectedAnalysisId(finalRes.record.id);
+      notify(
+        `Dossiê concluído! Total: ${(
+          (finalRes.usage?.totalInputTokens || 0) +
+          (finalRes.usage?.totalOutputTokens || 0)
+        ).toLocaleString("pt-BR")} tokens.`
+      );
+    } catch (err) {
+      notify(`Erro durante a análise: ${err.message}`);
+    } finally {
+      setPdfAnalyzing(false);
+    }
+  };
+
+  const handleAskProcessQuestion = async (e) => {
+    e.preventDefault();
+    const activeRec =
+      (state?.processAnalyses || []).find((p) => p.id === selectedAnalysisId) ||
+      state?.processAnalyses?.[0] ||
+      null;
+    if (!processQuestion.trim() || (!activeRec && !pdfDocData)) return;
+
+    setAskingProcess(true);
+    try {
+      const samePdfLoaded =
+        pdfDocData &&
+        (!activeRec || pdfDocData.fileName === activeRec.fileName);
+      const relevantExcerpts = samePdfLoaded
+        ? findRelevantPagesLocal(pdfDocData.pages, processQuestion.trim(), 8)
+        : [];
+
+      const res = await apiFetch("/api/process/ask", {
+        method: "POST",
+        body: JSON.stringify({
+          analysisId: activeRec?.id || "",
+          fileName: activeRec?.fileName || pdfDocData?.fileName || "Processo.pdf",
+          consolidatedSummary: activeRec?.analysis || "",
+          question: processQuestion.trim(),
+          relevantExcerpts,
+        }),
+      });
+
+      if (res.state) setState(res.state);
+      setProcessQuestion("");
+      notify(
+        relevantExcerpts.length > 0
+          ? `Respondido consultando ${relevantExcerpts.length} páginas relevantes (${(
+              (res.usage?.inputTokens || 0) + (res.usage?.outputTokens || 0)
+            ).toLocaleString("pt-BR")} tokens)!`
+          : "Respondido com base no dossiê consolidado."
+      );
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setAskingProcess(false);
+    }
+  };
+
+  const handleDeleteProcessAnalysis = async (id) => {
+    setBusyAction(`del-proc-${id}`);
+    try {
+      const res = await apiFetch(`/api/process/analyses/${id}`, {
+        method: "DELETE",
+      });
+      setState(res.state);
+      setConfirmDeleteAnalysisId("");
+      if (selectedAnalysisId === id) setSelectedAnalysisId("");
+      notify("Dossiê removido do histórico.");
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleCopyAnalysis = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify("Dossiê copiado para a área de transferência.");
+    } catch {
+      notify("Não foi possível copiar automaticamente.");
+    }
+  };
+
+  const handleDownloadAnalysisTxt = (record) => {
+    try {
+      const qaText = (record.qaHistory || [])
+        .map(
+          (qa, idx) =>
+            `\n--- PERGUNTA ${idx + 1} (${qa.createdAt}) ---\nP: ${qa.question}\nR: ${qa.answer}`
+        )
+        .join("\n");
+      const content = `DOSSIÊ PROCESSUAL — ${state?.firmName || "Central Jurídica"}\nArquivo: ${
+        record.fileName
+      }\nData: ${record.createdAt}\nPáginas analisadas: ${record.analyzedPages}/${
+        record.totalPages
+      } (${record.mode === "economy" ? "Modo Ultra-Econômico" : "Modo Integral"})\nModelo: ${
+        record.model
+      } | Tokens: ${(record.inputTokens || 0) + (record.outputTokens || 0)}\n\n${
+        record.analysis
+      }\n${qaText}`;
+      const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `dossie-${record.fileName.replace(/\.[^.]+$/, "")}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      notify("Arquivo .txt baixado com sucesso.");
+    } catch {
+      notify("Erro ao exportar arquivo .txt.");
+    }
+  };
+
   const handleSendMorningBrief = async () => {
     setBusyAction("morning-brief");
     try {
@@ -984,6 +1725,27 @@ export default function App() {
     return Object.values(state.connections).filter((c) => c.connected).length;
   }, [state?.connections]);
 
+  const pdfChunkPreview = useMemo(() => {
+    if (!pdfDocData) return null;
+    const eco = buildAnalysisChunks(pdfDocData.pages, "economy");
+    const full = buildAnalysisChunks(pdfDocData.pages, "full");
+    return {
+      ecoChunks: eco.chunks.length,
+      ecoPages: eco.selectedPagesCount,
+      ecoEstTokens: Math.ceil(eco.totalChars / 3.7) + eco.chunks.length * 900 + 3500,
+      fullChunks: full.chunks.length,
+      fullPages: full.selectedPagesCount,
+      fullEstTokens:
+        Math.ceil(full.totalChars / 3.7) + full.chunks.length * 900 + 4500,
+    };
+  }, [pdfDocData]);
+
+  const activeProcessRecord = useMemo(() => {
+    const list = state?.processAnalyses || [];
+    if (list.length === 0) return null;
+    return list.find((p) => p.id === selectedAnalysisId) || list[0];
+  }, [state?.processAnalyses, selectedAnalysisId]);
+
   /* =========================================================================
      TELA DE LOGIN (PROTEÇÃO LGPD)
   ========================================================================= */
@@ -1107,6 +1869,7 @@ export default function App() {
 
   const navItems = [
     { id: "painel", label: "Painel Principal", icon: LayoutDashboard },
+    { id: "processos", label: "Processos PDF (IA)", icon: FileText },
     { id: "crm", label: "CRM & Atendimento", icon: MessageSquare },
     { id: "agentes", label: "Agentes de IA", icon: Bot },
     { id: "marketing", label: "Marketing", icon: Megaphone },
@@ -2391,432 +3154,566 @@ export default function App() {
         )}
 
         {/* ===================================================================
-            5. FINANCEIRO & CAIXA
+            7. ANALISADOR ECONÔMICO DE PROCESSOS PDF (200 A 400+ PÁGINAS)
         =================================================================== */}
-        {activeTab === "financeiro" && (
-          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h2 className="text-lg font-bold text-slate-900">
-                  Financeiro IA: Caixa do Dia & Cobrança de Atrasados
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Todo dia de manhã o servidor confere o caixa e enfileira
-                  cobranças de parcelas vencidas para sua aprovação antes do
-                  envio no WhatsApp.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="number"
-                  step="0.01"
-                  value={openingBalanceInput}
-                  onChange={(e) => setOpeningBalanceInput(e.target.value)}
-                  placeholder="Saldo inicial (R$)"
-                  className="w-36 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  disabled={busyAction === "morning-cash"}
-                  onClick={handleMorningCashCheck}
-                  className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-semibold cursor-pointer ${
-                    state.morningCashCheck?.done
-                      ? "bg-emerald-100 text-emerald-900"
-                      : "bg-slate-900 text-white hover:bg-slate-800"
-                  }`}
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  <span>Conferir Caixa & Gerar Cobranças</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                <span className="text-xs text-slate-500">
-                  Saldo do Caixa do Dia
-                </span>
-                <div className="text-2xl font-bold text-slate-900 mt-1">
-                  {formatBRL(cashSummary.saldoDia)}
-                </div>
-              </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                <span className="text-xs text-slate-500">
-                  Entradas Confirmadas
-                </span>
-                <div className="text-2xl font-bold text-emerald-700 mt-1">
-                  {formatBRL(cashSummary.entradas)}
-                </div>
-              </div>
-              <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-4">
-                <span className="text-xs text-amber-900">
-                  Em Cobrança / Atraso ({cashSummary.overdueCount})
-                </span>
-                <div className="text-2xl font-bold text-amber-900 mt-1">
-                  {formatBRL(cashSummary.emCobranca)}
-                </div>
-              </div>
-            </div>
-
-            <form
-              onSubmit={handleAddTransaction}
-              className="grid grid-cols-1 sm:grid-cols-12 gap-2.5"
-            >
-              <select
-                value={txType}
-                onChange={(e) => setTxType(e.target.value)}
-                className="sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2.5 text-xs sm:text-sm bg-white focus:border-slate-900 focus:outline-none"
-              >
-                <option value="entrada">Entrada</option>
-                <option value="saída">Saída</option>
-                <option value="cobrança">Cobrança (Atraso)</option>
-              </select>
-              <input
-                type="text"
-                placeholder="Cliente"
-                value={txClient}
-                onChange={(e) => setTxClient(e.target.value)}
-                className="sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2.5 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
-              />
-              <input
-                type="text"
-                placeholder="WhatsApp (5541...)"
-                value={txPhone}
-                onChange={(e) => setTxPhone(e.target.value)}
-                className="sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2.5 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
-              />
-              <input
-                type="text"
-                placeholder="Descrição / parcela"
-                value={txDescription}
-                onChange={(e) => setTxDescription(e.target.value)}
-                className="sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2.5 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
-              />
-              <input
-                type="number"
-                step="0.01"
-                placeholder="Valor R$"
-                value={txAmount}
-                onChange={(e) => setTxAmount(e.target.value)}
-                className="sm:col-span-1 rounded-xl border border-slate-300 px-2.5 py-2.5 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
-              />
-              <input
-                type="date"
-                value={txDueDate}
-                onChange={(e) => setTxDueDate(e.target.value)}
-                className="sm:col-span-2 rounded-xl border border-slate-300 px-2.5 py-2.5 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={busyAction === "add-tx"}
-                className="sm:col-span-1 rounded-xl bg-slate-900 px-3 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
-              >
-                Lançar
-              </button>
-            </form>
-
-            {state.transactions.length === 0 ? (
-              <p className="text-xs text-slate-500 rounded-xl border border-slate-100 bg-slate-50 p-4">
-                Nenhum lançamento financeiro registrado ainda.
-              </p>
-            ) : (
-              <div className="space-y-2.5">
-                {state.transactions.map((tx) => (
-                  <div
-                    key={tx.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 p-3.5 text-xs sm:text-sm"
-                  >
-                    <div>
-                      <span className="font-bold text-slate-900">
-                        {tx.client}
-                      </span>
-                      <span className="text-slate-500">
-                        {" "}
-                        • {tx.description} ({tx.type})
-                        {tx.dueDate ? ` • Venc.: ${tx.dueDate}` : ""}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2.5">
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                        {tx.status}
-                      </span>
-                      <span className="font-bold text-slate-900">
-                        {formatBRL(tx.amount)}
-                      </span>
-                      {tx.type === "cobrança" && tx.status !== "pago" && (
-                        <button
-                          type="button"
-                          onClick={() => handleMarkTxPaid(tx.id)}
-                          className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
-                        >
-                          Dar Baixa
-                        </button>
-                      )}
-                      {confirmDeleteTxId !== tx.id ? (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteTxId(tx.id)}
-                          title="Excluir lançamento"
-                          className="text-slate-400 hover:text-rose-600 p-1 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      ) : (
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={busyAction === `del-tx-${tx.id}`}
-                            onClick={() => handleDeleteTransaction(tx.id)}
-                            className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 cursor-pointer"
-                          >
-                            Excluir
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteTxId("")}
-                            className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 cursor-pointer"
-                          >
-                            Não
-                          </button>
-                        </div>
-                      )}
-                    </div>
+        {activeTab === "processos" && (
+          <div className="space-y-6">
+            {/* Cabeçalho explicativo e alerta LGPD */}
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-indigo-700">
+                    <FileText className="h-4 w-4 text-indigo-600" />
+                    <span>Leitura Econômica de Autos (200 a 400+ Páginas)</span>
                   </div>
-                ))}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* ===================================================================
-            6. ROTINAS & APROVAÇÕES
-        =================================================================== */}
-        {activeTab === "rotinas" && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <section className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-lg font-bold text-slate-900">
-                    Histórico & Fila de Aprovações ({pendingApprovals.length}{" "}
-                    pendentes)
+                  <h2 className="text-lg sm:text-xl font-bold text-slate-900">
+                    Analisador de Processos PDF com Economia Extrema de Tokens
                   </h2>
-                  <p className="text-xs text-slate-500">
-                    Nada sai sem a aprovação da Dra. Jancieli.
+                  <p className="text-xs sm:text-sm text-slate-600">
+                    O PDF é lido e limpo <strong>100% no seu navegador</strong> (nunca
+                    sobe o arquivo bruto para o servidor), remove cabeçalhos/assinaturas
+                    do PJe/e-SAJ e envia apenas blocos enxutos para a IA.
                   </p>
                 </div>
 
-                {!confirmReset ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmReset(true);
-                      setResetPasswordInput("");
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>Limpar Dados</span>
-                  </button>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <input
-                      type="password"
-                      placeholder="Senha da Dra. Jancieli"
-                      value={resetPasswordInput}
-                      onChange={(e) => setResetPasswordInput(e.target.value)}
-                      className="w-40 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs focus:border-rose-600 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={busyAction === "reset"}
-                      onClick={handleResetBase}
-                      className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 cursor-pointer"
-                    >
-                      Confirmar Limpeza
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmReset(false);
-                        setResetPasswordInput("");
-                      }}
-                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 cursor-pointer"
-                    >
-                      Cancelar
-                    </button>
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700">
+                    <Bot className="h-3.5 w-3.5 text-indigo-600" />
+                    <span>
+                      Motor atual:{" "}
+                      <strong>
+                        {(state.connections?.openai?.provider || "IA").toUpperCase()} (
+                        {state.connections?.openai?.model || "padrão"})
+                      </strong>
+                    </span>
+                  </span>
+                </div>
               </div>
 
-              {state.approvals.length === 0 ? (
-                <p className="text-xs text-slate-500 rounded-xl border border-slate-100 bg-slate-50 p-4">
-                  Nenhuma solicitação registrada ainda.
-                </p>
-              ) : (
-                <div className="space-y-3">
-                  {state.approvals.map((item) => (
-                    <div
-                      key={item.id}
-                      className="rounded-xl border border-slate-200 p-4 space-y-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-indigo-700">
-                          {item.category} • {item.agent}
-                        </span>
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                            item.status === "pendente"
-                              ? "bg-amber-100 text-amber-900"
-                              : item.status === "aprovado"
-                              ? "bg-emerald-100 text-emerald-800"
-                              : "bg-rose-100 text-rose-800"
-                          }`}
-                        >
-                          {item.status}
-                        </span>
-                      </div>
-                      <h3 className="text-sm font-bold text-slate-900">
-                        {item.title}
-                      </h3>
-                      <p className="text-xs text-slate-700 whitespace-pre-wrap">
-                        {item.proposedAction}
-                      </p>
-                      {item.executionSummary && (
-                        <p className="text-[11px] text-emerald-700 font-medium">
-                          Execução: {item.executionSummary}
-                        </p>
-                      )}
-                      {item.status === "pendente" && (
-                        <div className="flex gap-2 pt-1">
-                          <button
-                            type="button"
-                            disabled={busyAction === item.id}
-                            onClick={() => handleApproveItem(item.id)}
-                            className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 cursor-pointer"
-                          >
-                            Aprovar
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyAction === item.id}
-                            onClick={() => handleRejectItem(item.id)}
-                            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
-                          >
-                            Rejeitar
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
+              {/* Aviso de sigilo OAB/LGPD caso esteja no APInex */}
+              {state.connections?.openai?.provider === "apinex" && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs text-amber-900 flex items-start gap-2.5">
+                  <Shield className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div>
+                    <strong>Aviso de Sigilo (OAB / LGPD):</strong> Você está usando o{" "}
+                    <strong>APInex</strong> (servidor intermediário). Mantenha a opção{" "}
+                    <strong>Anonimizar CPFs/CNPJs/E-mails</strong> ativada abaixo para
+                    testes ou conecte a chave oficial da Anthropic (
+                    <code>claude-haiku-5-5</code>) para processos sigilosos reais (~R$ 0,08
+                    a R$ 0,40 por processo de 400 págs).
+                  </div>
                 </div>
               )}
-            </section>
 
-            <section className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-              <div>
-                <h2 className="text-lg font-bold text-slate-900">
-                  Rotinas Diárias do Escritório
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Aparecem automaticamente no Resumo da Manhã do Assistente
-                  Pessoal.
-                </p>
-              </div>
+              {/* Área de upload + controles de economia */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1">
+                <div className="lg:col-span-5 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/70 p-5 flex flex-col items-center justify-center text-center space-y-3">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-900 text-white">
+                    <Upload className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">
+                      {pdfDocData
+                        ? pdfDocData.fileName
+                        : "Anexe o PDF inteiro do processo (PJe, e-SAJ, eProc)"}
+                    </p>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Suporta arquivos grandes de 200 a 500+ páginas (.pdf ou .txt)
+                    </p>
+                  </div>
 
-              <form onSubmit={handleAddRoutine} className="space-y-2.5">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <input
-                    type="text"
-                    placeholder="Horário (09:00)"
-                    value={routineTime}
-                    onChange={(e) => setRoutineTime(e.target.value)}
-                    className="rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
-                  />
-                  <select
-                    value={routineOwner}
-                    onChange={(e) => setRoutineOwner(e.target.value)}
-                    className="sm:col-span-2 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm bg-white focus:border-slate-900 focus:outline-none"
-                  >
-                    <option>Assistente Pessoal</option>
-                    <option>Financeiro IA</option>
-                    <option>SDR + Marketing IA</option>
-                    <option>Atendimento & Pós-Venda IA</option>
-                  </select>
+                  <label className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-slate-800 transition cursor-pointer">
+                    <Upload className="h-4 w-4" />
+                    <span>
+                      {pdfExtracting
+                        ? `Extraindo pág. ${pdfExtractProgress.current}/${pdfExtractProgress.total}...`
+                        : pdfDocData
+                        ? "Trocar PDF"
+                        : "Selecionar PDF do Processo"}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".pdf,.txt,application/pdf,text/plain"
+                      disabled={pdfExtracting || pdfAnalyzing}
+                      onChange={handlePdfFileSelect}
+                      className="hidden"
+                    />
+                  </label>
+
+                  {pdfDocData && (
+                    <div className="w-full rounded-lg bg-white border border-slate-200 p-2.5 text-[11px] text-slate-600 grid grid-cols-3 gap-2">
+                      <div>
+                        <span className="block text-slate-400">Páginas</span>
+                        <strong className="text-slate-900">
+                          {pdfDocData.totalPages} ({pdfDocData.fileSizeMB} MB)
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-slate-400">Lixo Removido</span>
+                        <strong className="text-emerald-700">
+                          -{pdfDocData.charsSavedPct}% tokens
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-slate-400">Sem Texto (Scan)</span>
+                        <strong
+                          className={
+                            pdfDocData.scannedPageNumbers.length > 0
+                              ? "text-amber-700"
+                              : "text-slate-900"
+                          }
+                        >
+                          {pdfDocData.scannedPageNumbers.length} págs
+                        </strong>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="Descrição da rotina"
-                    value={routineTitle}
-                    onChange={(e) => setRoutineTitle(e.target.value)}
-                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer shrink-0"
-                  >
-                    Adicionar
-                  </button>
-                </div>
-              </form>
 
-              {state.routines.length === 0 ? (
-                <p className="text-xs text-slate-500 rounded-xl border border-slate-100 bg-slate-50 p-4">
-                  Nenhuma rotina cadastrada ainda.
-                </p>
-              ) : (
-                <div className="space-y-2.5">
-                  {state.routines.map((rot) => (
-                    <div
-                      key={rot.id}
-                      className={`rounded-xl border p-3.5 flex items-start gap-3 ${
-                        rot.done
-                          ? "border-emerald-200 bg-emerald-50/50 text-slate-500"
-                          : "border-slate-200 bg-white text-slate-900"
+                {/* Configurações de economia e instrução personalizada */}
+                <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-slate-50/40 p-4 space-y-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      disabled={pdfAnalyzing}
+                      onClick={() => setPdfMode("economy")}
+                      className={`text-left rounded-xl border p-3 transition cursor-pointer ${
+                        pdfMode === "economy"
+                          ? "border-slate-900 bg-slate-900 text-white shadow-sm"
+                          : "border-slate-200 bg-white text-slate-800 hover:bg-slate-50"
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => handleToggleRoutine(rot)}
-                        className={`mt-0.5 flex h-4 w-4 items-center justify-center rounded border shrink-0 cursor-pointer ${
-                          rot.done
-                            ? "border-emerald-600 bg-emerald-600 text-white"
-                            : "border-slate-300 bg-white"
-                        }`}
-                      >
-                        {rot.done && <Check className="h-3 w-3" />}
-                      </button>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex justify-between gap-2">
-                          <span
-                            className={`text-xs sm:text-sm font-semibold ${
-                              rot.done ? "line-through" : ""
-                            }`}
-                          >
-                            {rot.title}
-                          </span>
-                          <span className="text-xs text-slate-400 shrink-0">
-                            {rot.time}
-                          </span>
-                        </div>
-                        <span className="text-xs text-slate-500">
-                          {rot.owner}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold">
+                          <Zap className="h-3.5 w-3.5 text-amber-400" />
+                          Modo Ultra-Econômico
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            pdfMode === "economy"
+                              ? "bg-emerald-500/20 text-emerald-200"
+                              : "bg-emerald-50 text-emerald-700"
+                          }`}
+                        >
+                          -80% tokens
                         </span>
                       </div>
+                      <p
+                        className={`text-[11px] mt-1 ${
+                          pdfMode === "economy" ? "text-slate-300" : "text-slate-500"
+                        }`}
+                      >
+                        Prioriza Inicial, Contestação, Sentença, Decisões, Laudos e
+                        Cálculos ignorando burocracia.
+                      </p>
+                      {pdfChunkPreview && (
+                        <p
+                          className={`text-[11px] font-semibold mt-1.5 ${
+                            pdfMode === "economy" ? "text-amber-300" : "text-indigo-700"
+                          }`}
+                        >
+                          ~{pdfChunkPreview.ecoPages} págs decisivas •{" "}
+                          {pdfChunkPreview.ecoChunks} blocos • ~
+                          {pdfChunkPreview.ecoEstTokens.toLocaleString("pt-BR")} tokens (
+                          {estimateHaikuCostBRL(pdfChunkPreview.ecoEstTokens)} no Haiku)
+                        </p>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={pdfAnalyzing}
+                      onClick={() => setPdfMode("full")}
+                      className={`text-left rounded-xl border p-3 transition cursor-pointer ${
+                        pdfMode === "full"
+                          ? "border-slate-900 bg-slate-900 text-white shadow-sm"
+                          : "border-slate-200 bg-white text-slate-800 hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold">
+                          <Layers className="h-3.5 w-3.5 text-indigo-400" />
+                          Modo Leitura Integral
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            pdfMode === "full"
+                              ? "bg-indigo-500/25 text-indigo-200"
+                              : "bg-indigo-50 text-indigo-700"
+                          }`}
+                        >
+                          100% do texto
+                        </span>
+                      </div>
+                      <p
+                        className={`text-[11px] mt-1 ${
+                          pdfMode === "full" ? "text-slate-300" : "text-slate-500"
+                        }`}
+                      >
+                        Lê todas as páginas com texto em blocos seguros (Map-Reduce) sem
+                        estourar servidor nem contexto.
+                      </p>
+                      {pdfChunkPreview && (
+                        <p
+                          className={`text-[11px] font-semibold mt-1.5 ${
+                            pdfMode === "full" ? "text-amber-300" : "text-indigo-700"
+                          }`}
+                        >
+                          {pdfChunkPreview.fullPages} págs úteis •{" "}
+                          {pdfChunkPreview.fullChunks} blocos • ~
+                          {pdfChunkPreview.fullEstTokens.toLocaleString("pt-BR")} tokens (
+                          {estimateHaikuCostBRL(pdfChunkPreview.fullEstTokens)} no Haiku)
+                        </p>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <select
+                      value={pdfFocusArea}
+                      disabled={pdfAnalyzing}
+                      onChange={(e) => setPdfFocusArea(e.target.value)}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
+                    >
+                      <option>Análise Jurídica Geral</option>
+                      <option>Direito Trabalhista (Verbas, Provas e Sentença)</option>
+                      <option>Direito Cível / Contratos / Indenizações</option>
+                      <option>Direito de Família e Sucessões</option>
+                      <option>Direito Previdenciário (INSS / Perícia / CNIS)</option>
+                      <option>Análise para Recurso / Contrarrazões</option>
+                      <option>Liquidação de Sentença e Cálculos</option>
+                    </select>
+
+                    <button
+                      type="button"
+                      disabled={pdfAnalyzing}
+                      onClick={handleTogglePdfAnonymize}
+                      className={`inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition cursor-pointer ${
+                        pdfAnonymizeLgpd
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                          : "border-slate-300 bg-white text-slate-600"
+                      }`}
+                    >
+                      <Shield className="h-3.5 w-3.5" />
+                      <span>
+                        Anonimizar CPF/CNPJ/E-mail (LGPD):{" "}
+                        {pdfAnonymizeLgpd ? "ON" : "OFF"}
+                      </span>
+                    </button>
+                  </div>
+
+                  <input
+                    type="text"
+                    disabled={pdfAnalyzing}
+                    value={pdfCustomInstruction}
+                    onChange={(e) => setPdfCustomInstruction(e.target.value)}
+                    placeholder="Instrução específica opcional (ex.: Verificar prescrição bienal, pontos fracos da contestação ou teses para recurso)"
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
+                  />
+
+                  {/* Barra de progresso ou botão iniciar */}
+                  {pdfAnalyzing ? (
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-indigo-950">
+                          {pdfAnalyzeProgress.stage}
+                        </span>
+                        <span className="text-indigo-700 font-medium shrink-0">
+                          {pdfAnalyzeProgress.tokensSoFar.toLocaleString("pt-BR")} tokens
+                        </span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-indigo-200 overflow-hidden">
+                        <div
+                          className="h-full bg-indigo-700 transition-all duration-300"
+                          style={{
+                            width: `${
+                              pdfAnalyzeProgress.total > 0
+                                ? Math.min(
+                                    100,
+                                    Math.round(
+                                      (pdfAnalyzeProgress.current /
+                                        pdfAnalyzeProgress.total) *
+                                        100
+                                    )
+                                  )
+                                : 10
+                            }%`,
+                          }}
+                        />
+                      </div>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={handleCancelProcessAnalysis}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer"
+                        >
+                          <StopCircle className="h-3.5 w-3.5" />
+                          <span>Cancelar Análise</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-500">
+                        {pdfDocData?.scannedPageNumbers?.length > 0
+                          ? `Aviso: ${pdfDocData.scannedPageNumbers.length} pág(s) são imagens escaneadas sem texto (ex.: págs. ${pdfDocData.scannedPageNumbers
+                              .slice(0, 6)
+                              .join(", ")}).`
+                          : "Texto integral fica apenas na memória local; somente o dossiê final é salvo no banco."}
+                      </span>
                       <button
                         type="button"
-                        onClick={() => handleDeleteRoutine(rot.id)}
-                        className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                        title="Excluir rotina"
+                        disabled={!pdfDocData || pdfExtracting}
+                        onClick={handleStartProcessAnalysis}
+                        className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Sparkles className="h-4 w-4" />
+                        <span>Iniciar Análise Econômica</span>
                       </button>
                     </div>
-                  ))}
+                  )}
                 </div>
-              )}
+              </div>
             </section>
+
+            {/* Histórico de Dossiês + Visualizador + Perguntas Direcionadas (RAG Local) */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Lista lateral de processos analisados */}
+              <section className="lg:col-span-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between px-1">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Dossiês Salvos ({(state.processAnalyses || []).length}/40)
+                  </h3>
+                  <span className="text-[11px] text-slate-400">Resumo compacto</span>
+                </div>
+
+                {!(state.processAnalyses || []).length ? (
+                  <p className="text-xs text-slate-500 p-3 rounded-xl bg-slate-50 border border-slate-100">
+                    Nenhum processo analisado ainda. Anexe um PDF acima para gerar o
+                    primeiro dossiê jurídico econômico.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1">
+                    {state.processAnalyses.map((rec) => {
+                      const active = activeProcessRecord?.id === rec.id;
+                      const totalTok =
+                        Number(rec.inputTokens || 0) + Number(rec.outputTokens || 0);
+                      return (
+                        <div
+                          key={rec.id}
+                          className={`rounded-xl border p-3 transition ${
+                            active
+                              ? "border-slate-900 bg-slate-900 text-white"
+                              : "border-slate-200 bg-white hover:bg-slate-50 text-slate-900"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedAnalysisId(rec.id);
+                              setConfirmDeleteAnalysisId("");
+                            }}
+                            className="w-full text-left cursor-pointer space-y-1"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="text-xs sm:text-sm font-bold line-clamp-2">
+                                {rec.fileName}
+                              </span>
+                              <span
+                                className={`text-[10px] rounded-full px-2 py-0.5 shrink-0 font-semibold ${
+                                  active
+                                    ? "bg-white/15 text-amber-200"
+                                    : "bg-indigo-50 text-indigo-700"
+                                }`}
+                              >
+                                {rec.mode === "economy" ? "Econômico" : "Integral"}
+                              </span>
+                            </div>
+                            <p
+                              className={`text-[11px] ${
+                                active ? "text-slate-300" : "text-slate-500"
+                              }`}
+                            >
+                              {rec.analyzedPages}/{rec.totalPages} págs •{" "}
+                              {totalTok.toLocaleString("pt-BR")} tokens • {rec.createdAt}
+                            </p>
+                          </button>
+
+                          <div className="mt-2 pt-2 border-t border-white/10 flex items-center justify-between">
+                            <span
+                              className={`text-[10px] truncate ${
+                                active ? "text-slate-300" : "text-slate-400"
+                              }`}
+                            >
+                              {rec.model}
+                            </span>
+                            {confirmDeleteAnalysisId !== rec.id ? (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteAnalysisId(rec.id)}
+                                className={`text-[11px] inline-flex items-center gap-1 cursor-pointer ${
+                                  active
+                                    ? "text-rose-300 hover:text-rose-200"
+                                    : "text-slate-400 hover:text-rose-600"
+                                }`}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>Excluir</span>
+                              </button>
+                            ) : (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={busyAction === `del-proc-${rec.id}`}
+                                  onClick={() => handleDeleteProcessAnalysis(rec.id)}
+                                  className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white cursor-pointer"
+                                >
+                                  Confirmar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteAnalysisId("")}
+                                  className="rounded bg-slate-200 px-2 py-0.5 text-[10px] text-slate-800 cursor-pointer"
+                                >
+                                  Não
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Visualizador do Dossiê + Perguntas Direcionadas */}
+              <section className="lg:col-span-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-5">
+                {!activeProcessRecord ? (
+                  <div className="py-12 text-center space-y-2">
+                    <FileText className="h-9 w-9 text-slate-300 mx-auto" />
+                    <p className="text-sm font-semibold text-slate-700">
+                      Nenhum dossiê selecionado
+                    </p>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                      Anexe um processo PDF acima (200 a 400+ páginas) e clique em{" "}
+                      <strong>Iniciar Análise Econômica</strong> para gerar o dossiê
+                      estruturado com citações de páginas <code>[p. X]</code>.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="border-b border-slate-100 pb-4 flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-base font-bold text-slate-900">
+                          {activeProcessRecord.fileName}
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {activeProcessRecord.focusArea} •{" "}
+                          {activeProcessRecord.analyzedPages}/
+                          {activeProcessRecord.totalPages} páginas analisadas •{" "}
+                          {(
+                            Number(activeProcessRecord.inputTokens || 0) +
+                            Number(activeProcessRecord.outputTokens || 0)
+                          ).toLocaleString("pt-BR")}{" "}
+                          tokens ({activeProcessRecord.model})
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyAnalysis(activeProcessRecord.analysis)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>Copiar</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadAnalysisTxt(activeProcessRecord)}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>Baixar .TXT</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Conteúdo do Dossiê */}
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 max-h-[430px] overflow-y-auto">
+                      <div className="whitespace-pre-wrap text-xs sm:text-sm text-slate-800 leading-relaxed font-sans">
+                        {activeProcessRecord.analysis}
+                      </div>
+                    </div>
+
+                    {/* Chat Econômico de Perguntas Direcionadas (Busca Local / RAG) */}
+                    <div className="border-t border-slate-100 pt-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-bold text-slate-900 inline-flex items-center gap-1.5">
+                            <Search className="h-4 w-4 text-indigo-600" />
+                            <span>
+                              Perguntar Detalhes dos Autos (Busca Econômica por Página)
+                            </span>
+                          </h4>
+                          <p className="text-[11px] text-slate-500">
+                            {pdfDocData &&
+                            pdfDocData.fileName === activeProcessRecord.fileName
+                              ? "PDF carregado na memória: cada pergunta envia apenas as 8 páginas mais relevantes (~6k tokens)."
+                              : "Responde usando o dossiê salvo (se quiser busca profunda nas 400 págs, basta reanexar o mesmo PDF acima)."}
+                          </p>
+                        </div>
+                      </div>
+
+                      {(activeProcessRecord.qaHistory || []).length > 0 && (
+                        <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+                          {activeProcessRecord.qaHistory.map((qa) => (
+                            <div
+                              key={qa.id}
+                              className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3 space-y-1.5 text-xs sm:text-sm"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-indigo-800 font-semibold">
+                                <span>Pergunta: {qa.question}</span>
+                                <span className="shrink-0 text-slate-500 font-normal">
+                                  {qa.pagesUsed?.length > 0
+                                    ? `Págs. ${qa.pagesUsed.join(", ")} • `
+                                    : ""}
+                                  {Number(qa.tokensUsed || 0).toLocaleString("pt-BR")} tok
+                                </span>
+                              </div>
+                              <p className="text-slate-800 whitespace-pre-wrap text-xs">
+                                {qa.answer}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <form
+                        onSubmit={handleAskProcessQuestion}
+                        className="flex flex-col sm:flex-row gap-2"
+                      >
+                        <input
+                          type="text"
+                          value={processQuestion}
+                          onChange={(e) => setProcessQuestion(e.target.value)}
+                          placeholder="Ex.: O que disse a testemunha sobre horas extras? Qual o índice de juros da sentença?"
+                          className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-xs sm:text-sm focus:border-slate-900 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={askingProcess || !processQuestion.trim()}
+                          className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer shrink-0"
+                        >
+                          <Send className="h-4 w-4" />
+                          <span>{askingProcess ? "Buscando..." : "Perguntar"}</span>
+                        </button>
+                      </form>
+                    </div>
+                  </>
+                )}
+              </section>
+            </div>
           </div>
         )}
       </main>
