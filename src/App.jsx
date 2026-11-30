@@ -810,10 +810,55 @@ export default function App() {
     }
   };
 
+  const canSaveConnection = useCallback(
+    (key) => {
+      const draft = connDrafts[key] || {};
+      if (key === "whatsappBusinessApi") {
+        return Boolean(
+          String(draft.phoneNumberId || "").trim() &&
+            (String(draft.accessToken || "").trim() || draft.hasAccessToken) &&
+            String(draft.verifyToken || "").trim()
+        );
+      }
+      if (key === "openai") {
+        return Boolean(
+          (String(draft.apiKey || "").trim() || draft.hasApiKey) &&
+            String(draft.model || "").trim()
+        );
+      }
+      if (key === "googleCalendar") {
+        return Boolean(
+          String(draft.calendarId || "").trim() &&
+            (String(draft.accessToken || "").trim() ||
+              draft.hasAccessToken ||
+              String(draft.webhookUrl || "").trim())
+        );
+      }
+      if (key === "adsMeta") {
+        return Boolean(
+          String(draft.adAccountId || "").trim() &&
+            (String(draft.accessToken || "").trim() || draft.hasAccessToken)
+        );
+      }
+      if (key === "financeiroPix") {
+        return Boolean(
+          String(draft.pixKeyHint || "").trim() ||
+            String(draft.endpointUrl || "").trim()
+        );
+      }
+      return false;
+    },
+    [connDrafts]
+  );
+
   const handleConnEnter = (e, key) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      handleSaveConnection(key, true);
+      if (canSaveConnection(key)) {
+        handleSaveConnection(key, true);
+      } else {
+        notify("Preencha todos os campos obrigatórios antes de salvar.");
+      }
     }
   };
 
@@ -2643,14 +2688,17 @@ export default function App() {
                       Status: {state.connections.whatsappBusinessApi?.lastSync}
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      disabled={busyAction === "test-whatsappBusinessApi"}
+                      disabled={
+                        !canSaveConnection("whatsappBusinessApi") ||
+                        busyAction === "test-whatsappBusinessApi"
+                      }
                       onClick={() =>
                         handleTestConnection("whatsappBusinessApi")
                       }
-                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                     >
                       {busyAction === "test-whatsappBusinessApi"
                         ? "Testando..."
@@ -2658,10 +2706,14 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      disabled={
+                        !canSaveConnection("whatsappBusinessApi") ||
+                        busyAction === "conn-whatsappBusinessApi"
+                      }
                       onClick={() =>
                         handleSaveConnection("whatsappBusinessApi", true)
                       }
-                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                         state.connections.whatsappBusinessApi?.connected
                           ? "bg-emerald-600 text-white"
                           : "bg-slate-900 text-white"
@@ -2669,12 +2721,23 @@ export default function App() {
                     >
                       Salvar
                     </button>
+                    {state.connections.whatsappBusinessApi?.connected && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleSaveConnection("whatsappBusinessApi", false)
+                        }
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+                      >
+                        Desvincular
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <input
                     type="text"
-                    placeholder="Phone Number ID (Meta)"
+                    placeholder="Phone Number ID (Meta) *"
                     value={connDrafts.whatsappBusinessApi?.phoneNumberId || ""}
                     onChange={(e) =>
                       updateConnDraft(
@@ -2688,7 +2751,7 @@ export default function App() {
                   />
                   <input
                     type="password"
-                    placeholder="Access Token Permanente da Meta"
+                    placeholder="Access Token Permanente da Meta *"
                     value={connDrafts.whatsappBusinessApi?.accessToken || ""}
                     onChange={(e) =>
                       updateConnDraft(
@@ -2702,7 +2765,7 @@ export default function App() {
                   />
                   <input
                     type="text"
-                    placeholder="Verify Token do Webhook (ex.: jc_advocacia_verify)"
+                    placeholder="Verify Token do Webhook *"
                     value={connDrafts.whatsappBusinessApi?.verifyToken || ""}
                     onChange={(e) =>
                       updateConnDraft(
@@ -2716,7 +2779,7 @@ export default function App() {
                   />
                   <input
                     type="text"
-                    placeholder="WhatsApp da Dra. Jancieli p/ Resumo da Manhã (5541...)"
+                    placeholder="WhatsApp da Dra. Jancieli p/ Resumo (opc.)"
                     value={
                       connDrafts.whatsappBusinessApi?.lawyerPersonalWhatsApp ||
                       ""
@@ -2756,12 +2819,15 @@ export default function App() {
                       Status: {state.connections.openai?.lastSync}
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      disabled={busyAction === "test-openai"}
+                      disabled={
+                        !canSaveConnection("openai") ||
+                        busyAction === "test-openai"
+                      }
                       onClick={() => handleTestConnection("openai")}
-                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                     >
                       {busyAction === "test-openai"
                         ? "Testando..."
@@ -2769,8 +2835,12 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      disabled={
+                        !canSaveConnection("openai") ||
+                        busyAction === "conn-openai"
+                      }
                       onClick={() => handleSaveConnection("openai", true)}
-                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                         state.connections.openai?.connected
                           ? "bg-emerald-600 text-white"
                           : "bg-slate-900 text-white"
@@ -2778,6 +2848,15 @@ export default function App() {
                     >
                       Salvar
                     </button>
+                    {state.connections.openai?.connected && (
+                      <button
+                        type="button"
+                        onClick={() => handleSaveConnection("openai", false)}
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+                      >
+                        Desvincular
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
@@ -2811,14 +2890,14 @@ export default function App() {
                     type="password"
                     placeholder={
                       (connDrafts.openai?.provider || "claude") === "claude"
-                        ? "Claude API Key (sk-ant-...)"
+                        ? "Claude API Key (sk-ant-...) *"
                         : (connDrafts.openai?.provider || "claude") === "apinex"
-                        ? "APInex API Key (sk-apx-...)"
+                        ? "APInex API Key (sk-apx-...) *"
                         : (connDrafts.openai?.provider || "claude") === "groq"
-                        ? "Groq API Key (gsk_...)"
+                        ? "Groq API Key (gsk_...) *"
                         : (connDrafts.openai?.provider || "claude") === "openai"
-                        ? "OpenAI API Key (sk-...)"
-                        : "Gemini API Key (AIza...)"
+                        ? "OpenAI API Key (sk-...) *"
+                        : "Gemini API Key (AIza...) *"
                     }
                     value={connDrafts.openai?.apiKey || ""}
                     onChange={(e) => {
@@ -2858,7 +2937,7 @@ export default function App() {
                   />
                   <input
                     type="text"
-                    placeholder="Modelo (claude-haiku-5-5)"
+                    placeholder="Modelo (claude-haiku-5-5) *"
                     value={connDrafts.openai?.model || "claude-haiku-5-5"}
                     onChange={(e) =>
                       updateConnDraft("openai", "model", e.target.value)
@@ -2897,12 +2976,15 @@ export default function App() {
                       Status: {state.connections.googleCalendar?.lastSync}
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      disabled={busyAction === "test-googleCalendar"}
+                      disabled={
+                        !canSaveConnection("googleCalendar") ||
+                        busyAction === "test-googleCalendar"
+                      }
                       onClick={() => handleTestConnection("googleCalendar")}
-                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                     >
                       {busyAction === "test-googleCalendar"
                         ? "Testando..."
@@ -2910,10 +2992,14 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      disabled={
+                        !canSaveConnection("googleCalendar") ||
+                        busyAction === "conn-googleCalendar"
+                      }
                       onClick={() =>
                         handleSaveConnection("googleCalendar", true)
                       }
-                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                         state.connections.googleCalendar?.connected
                           ? "bg-emerald-600 text-white"
                           : "bg-slate-900 text-white"
@@ -2921,12 +3007,23 @@ export default function App() {
                     >
                       Salvar
                     </button>
+                    {state.connections.googleCalendar?.connected && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleSaveConnection("googleCalendar", false)
+                        }
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+                      >
+                        Desvincular
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
                     type="text"
-                    placeholder="Calendar ID (primary ou e-mail)"
+                    placeholder="Calendar ID (primary ou e-mail) *"
                     value={connDrafts.googleCalendar?.calendarId || ""}
                     onChange={(e) =>
                       updateConnDraft(
@@ -2940,7 +3037,7 @@ export default function App() {
                   />
                   <input
                     type="password"
-                    placeholder="Google OAuth Access Token"
+                    placeholder="Google OAuth Access Token *"
                     value={connDrafts.googleCalendar?.accessToken || ""}
                     onChange={(e) =>
                       updateConnDraft(
@@ -2991,12 +3088,15 @@ export default function App() {
                       Status: {state.connections.adsMeta?.lastSync}
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      disabled={busyAction === "test-adsMeta"}
+                      disabled={
+                        !canSaveConnection("adsMeta") ||
+                        busyAction === "test-adsMeta"
+                      }
                       onClick={() => handleTestConnection("adsMeta")}
-                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                     >
                       {busyAction === "test-adsMeta"
                         ? "Testando..."
@@ -3004,8 +3104,12 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      disabled={
+                        !canSaveConnection("adsMeta") ||
+                        busyAction === "conn-adsMeta"
+                      }
                       onClick={() => handleSaveConnection("adsMeta", true)}
-                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                         state.connections.adsMeta?.connected
                           ? "bg-emerald-600 text-white"
                           : "bg-slate-900 text-white"
@@ -3013,12 +3117,21 @@ export default function App() {
                     >
                       Salvar
                     </button>
+                    {state.connections.adsMeta?.connected && (
+                      <button
+                        type="button"
+                        onClick={() => handleSaveConnection("adsMeta", false)}
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+                      >
+                        Desvincular
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
                     type="text"
-                    placeholder="Ad Account ID (act_...)"
+                    placeholder="Ad Account ID (act_...) *"
                     value={connDrafts.adsMeta?.adAccountId || ""}
                     onChange={(e) =>
                       updateConnDraft("adsMeta", "adAccountId", e.target.value)
@@ -3028,7 +3141,7 @@ export default function App() {
                   />
                   <input
                     type="password"
-                    placeholder="Meta Ads Access Token"
+                    placeholder="Meta Ads Access Token *"
                     value={connDrafts.adsMeta?.accessToken || ""}
                     onChange={(e) =>
                       updateConnDraft("adsMeta", "accessToken", e.target.value)
@@ -3071,21 +3184,28 @@ export default function App() {
                       Status: {state.connections.financeiroPix?.lastSync}
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
-                      disabled={busyAction === "test-financeiroPix"}
+                      disabled={
+                        !canSaveConnection("financeiroPix") ||
+                        busyAction === "test-financeiroPix"
+                      }
                       onClick={() => handleTestConnection("financeiroPix")}
-                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                     >
                       Validar
                     </button>
                     <button
                       type="button"
+                      disabled={
+                        !canSaveConnection("financeiroPix") ||
+                        busyAction === "conn-financeiroPix"
+                      }
                       onClick={() =>
                         handleSaveConnection("financeiroPix", true)
                       }
-                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                         state.connections.financeiroPix?.connected
                           ? "bg-emerald-600 text-white"
                           : "bg-slate-900 text-white"
@@ -3093,12 +3213,23 @@ export default function App() {
                     >
                       Salvar
                     </button>
+                    {state.connections.financeiroPix?.connected && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleSaveConnection("financeiroPix", false)
+                        }
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 cursor-pointer"
+                      >
+                        Desvincular
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <input
                     type="text"
-                    placeholder="Chave PIX do escritório (incluída nas cobranças)"
+                    placeholder="Chave PIX do escritório *"
                     value={connDrafts.financeiroPix?.pixKeyHint || ""}
                     onChange={(e) =>
                       updateConnDraft(
